@@ -1,8 +1,69 @@
 # AI @ UNC ChatGPT Installer
 
-This repository contains the Mac, Windows, and Linux/HPC installers for setting up ChatGPT Desktop and Codex CLI with UNC's Azure OpenAI-compatible endpoint.
+Cross-platform installers (macOS, Windows 11, and Linux/HPC) that configure **ChatGPT Desktop** and **Codex CLI** to use UNC's managed Azure OpenAI endpoint (`https://azureaiapi.cloud.unc.edu/openai/v1`).
 
-The goal is simple: a novice user should be able to paste the UNC API key, run the recommended setup, and end with ChatGPT/Codex configured for UNC. The installers back up existing config files before writing anything new.
+> **Prerequisite:** You need a valid UNC Azure OpenAI API key issued through UNC's authorization process before running setup. The installer does not grant API access by itself.
+
+---
+
+## Quick Start
+
+### macOS (Apple Silicon, macOS 14+)
+1. Download `AI-UNC-ChatGPT-Installer-AppleSilicon.zip` from **Releases** and unzip it.
+2. Open `AI @ UNC ChatGPT Installer.app`.
+3. Paste your UNC Azure OpenAI API key and click **Run Recommended Setup**.
+4. Once the connection test succeeds, install or open ChatGPT Desktop (or Codex CLI) from the final screen.
+
+### Windows 11
+1. Download `AI-UNC-ChatGPT-Installer-Windows.exe` from **Releases** and double-click it (single self-contained `.exe`; no extraction or separate .NET install needed).
+2. Paste your UNC Azure OpenAI API key and click **Run Recommended Setup**.
+
+### Linux / HPC (Terminal Only)
+1. Download `AI-UNC-ChatGPT-Installer-Linux-HPC.zip` from **Releases** and unzip it on the cluster.
+2. Run:
+   ```bash
+   chmod +x setup-codex-unc-cli.sh
+   ./setup-codex-unc-cli.sh
+   ```
+3. Enter your UNC API key, pick a model (or press Enter for the recommended default), optionally install Codex CLI, and let the script write and verify your Codex configuration.
+
+---
+
+## Replacing an API Key Later
+
+- **macOS:** Reopen the installer, click **Reconfigure API Key** (or **Run Recommended Setup**), and paste the new key. The installer updates Keychain and the live GUI environment immediately—just **Quit (`Cmd-Q`) and reopen ChatGPT Desktop** (no logout or reboot needed).
+- **Windows:** Reopen the installer, paste the new key, and run setup. Fully quit ChatGPT Desktop (including from the system tray if running in the background) and reopen it.
+- **Linux/HPC:** Re-run `./setup-codex-unc-cli.sh` with the new key, then open a new Bash session or run `source ~/.bashrc`.
+
+---
+
+## Models & Defaults
+
+- **Default model:** `gpt-6.1-sol` with `medium` reasoning effort.
+- Only approved UNC text/code deployments are offered (image, embedding, and audio deployments are excluded).
+- When Codex is installed, the installer writes a filtered model catalog (`<Codex home>/unc/model-catalog.json`) and sets `model_catalog_json` in `config.toml` so Codex only lists approved UNC models.
+- Existing `config.toml` files are backed up with a timestamp before any changes are written, and setup is only marked complete after a live test call to UNC's Responses API succeeds.
+
+---
+
+## Technical & Security Summary
+
+- **No administrator privileges required:** All three installers run strictly in user space and only modify the current user's Codex settings and credentials.
+- **Credentials stay out of `config.toml` by default:** Codex reads the key via `env_key = "UNC_AZURE_API_KEY"`:
+  - **macOS:** Stored in macOS login Keychain (`UNC_AZURE_API_KEY`) and exported to the user GUI session via `launchctl setenv` and a per-user LaunchAgent (`~/Library/LaunchAgents/edu.unc.codex.env.plist`).
+  - **Windows:** Stored as a per-user Windows environment variable (`UNC_AZURE_API_KEY`) and broadcast to the shell via `WM_SETTINGCHANGE`.
+  - **Linux/HPC:** Stored in a single installer-marked block appended to `~/.bashrc` (preserving file permissions, symlinks, and all content outside the block).
+  - Mac and Windows also include an opt-in plaintext fallback (`experimental_bearer_token` in a user-restricted `config.toml`) strictly for troubleshooting cases where environment-based auth cannot work.
+- **No secrets in logs or reports:** API keys are never written to setup receipts, logs, or diagnostic reports.
+- **Safe backups & clean removal:** Every installer backs up an existing `config.toml` before writing, and uninstall/reset restores or archives config files without deleting user project folders (`Documents/ChatGPT` or existing `Documents/Codex`).
+- **Endpoint & config locations:**
+  - Endpoint: `https://azureaiapi.cloud.unc.edu/openai/v1` (`wire_api = "responses"`)
+  - Codex home: `$CODEX_HOME` if set, otherwise `~/.codex` (Mac/Linux) or `%USERPROFILE%\.codex` (Windows)
+  - Support files (model catalog, receipts, helper scripts/logs): `<Codex home>/unc/`
+
+See the platform READMEs below for complete file paths, signing/notarization details, and build commands.
+
+---
 
 ## Repository Layout
 
@@ -25,79 +86,13 @@ Linux/
     setup-codex-unc-cli.sh
 ```
 
-The platform folders use the same `AI-UNC-ChatGPT-Installer` naming scheme. The Mac app is a native SwiftUI project, the Windows installer is a native C# WinForms application, and the Linux version is a plain Bash script for terminal-only environments.
+Do not commit local builds, `DerivedData/`, `bin/`, `obj/`, `.exe`, or `.zip` packages to the repository. Publish packaged releases via GitHub Releases or an internal UNC channel:
+- `AI-UNC-ChatGPT-Installer-AppleSilicon.zip` (Developer ID signed & Apple notarized)
+- `AI-UNC-ChatGPT-Installer-Windows.exe` (Authenticode signed for production distribution)
+- `AI-UNC-ChatGPT-Installer-Linux-HPC.zip`
 
-## Quick Start
+## Platform Guides
 
-### Mac
-
-Download `AI-UNC-ChatGPT-Installer-AppleSilicon.zip` from Releases. Unzip it, open `AI @ UNC ChatGPT Installer.app`, paste the UNC Azure OpenAI API key, and click `Run Recommended Setup`.
-
-The Mac release is for Apple Silicon Macs. Developers who want to build from source can open `Mac/AI-UNC-ChatGPT-Installer/AI-UNC-ChatGPT-Installer.xcodeproj`.
-
-### Windows
-
-Download `AI-UNC-ChatGPT-Installer-Windows.exe` from Releases, double-click it, paste the UNC Azure OpenAI API key, and click `Run Recommended Setup`. The self-contained GUI does not require extraction, a console window, or a separate .NET installation.
-
-### Linux/HPC
-
-Download `AI-UNC-ChatGPT-Installer-Linux-HPC.zip` from Releases. Unzip it on the cluster, then run:
-
-```bash
-chmod +x setup-codex-unc-cli.sh
-./setup-codex-unc-cli.sh
-```
-
-The script prompts for the UNC Azure OpenAI API key, lets the user keep the recommended model defaults, writes the Codex config, updates `~/.bashrc`, and then asks whether to install Codex CLI.
-
-## What The Installers Do
-
-- Respect `CODEX_HOME` when it is set.
-- Use the platform default Codex home when `CODEX_HOME` is not set.
-- Set `Documents/ChatGPT` as the default project parent path for new Mac/Windows installs without creating a ChatGPT Desktop project.
-- Use `Documents/Codex` when it already exists, otherwise `Documents/ChatGPT`; these are parent folders, not automatic ChatGPT Desktop projects.
-- Remove the old empty `Documents/Codex/ChatGPT` project folder if a previous installer run created it and it has no files.
-- Let advanced users choose a different project parent folder.
-- Default to `gpt-6.1-sol` with `medium` reasoning, the standard/default Codex effort.
-- Show a short, task-oriented description for every model and reasoning choice.
-- Offer `none` through `xhigh` for `gpt-6.1-sol` and `low`, `medium`, and `high` for `gpt-6-luna`.
-- On Mac and Windows, offer `low`, `medium`, `high`, `xhigh`, and `ultra` for `gpt-5.6-sol` and `gpt-5.6-terra`; offer `low` through `xhigh` for `gpt-5.6-luna` and the other verified earlier reasoning models.
-- Keep `max` out of the desktop installer because ChatGPT Desktop hides it by default. The generated catalog still preserves `max`, and the Linux/CLI installer still offers it where supported.
-- Offer only approved Codex text/code deployments. Image, embedding, and audio deployments are intentionally excluded.
-- Omit `model_reasoning_effort` for alternate models unless their supported values are known.
-- Keep one active approved model in `config.toml` and, when Codex is available, write a filtered `model_catalog_json` generated from Codex's current model catalog so Codex does not show unsupported OpenAI models.
-- Preserve each current Codex catalog entry's supported reasoning levels, using installer fallbacks only for synthesized approved entries.
-- Add approved GPT-6 and `gpt-5.6` entries to the filtered catalog when the local Codex catalog has not caught up yet.
-- Back up an existing `config.toml` before writing the UNC config.
-- Test the UNC Responses API endpoint before marking setup complete.
-- On Linux/HPC, append one marked API key block without replacing an existing `~/.bashrc`; reruns preserve its file identity, metadata, links, and all content outside that block.
-- Offer ChatGPT Desktop and Codex CLI install or launch actions only after configuration succeeds.
-- Open ChatGPT Desktop by default after setup without sending a workspace path, so a new install does not get an automatic project entry.
-- Keep setup receipts and support diagnostics for troubleshooting.
-- Record the installer version/build date in receipts and support diagnostics.
-- Reset or uninstall installer-created settings without deleting project parent folders or user files.
-
-## Security
-
-The API key is not written to `config.toml` in the normal setup path.
-
-- Mac stores the key in macOS Keychain and points Codex at `UNC_AZURE_API_KEY`.
-- Windows stores `UNC_AZURE_API_KEY` in the current user's environment because Codex reads it through the `config.toml` `env_key` setting.
-
-The Mac app has a plaintext fallback for support cases, but it should not be the default.
-
-## Distribution
-
-Current local package names:
-
-```text
-AI-UNC-ChatGPT-Installer-AppleSilicon.zip
-AI-UNC-ChatGPT-Installer-Windows.zip
-AI-UNC-ChatGPT-Installer-Linux-HPC.zip
-```
-
-## Platform Docs
-
-- [Mac installer notes](Mac/AI-UNC-ChatGPT-Installer/README.md)
-- [Windows installer notes](Windows/AI-UNC-ChatGPT-Installer/README.md)
-- [Linux/HPC installer notes](Linux/AI-UNC-ChatGPT-Installer/README.md)
+- [macOS Installer Guide](Mac/AI-UNC-ChatGPT-Installer/README.md)
+- [Windows 11 Installer Guide](Windows/AI-UNC-ChatGPT-Installer/README.md)
+- [Linux / HPC Installer Guide](Linux/AI-UNC-ChatGPT-Installer/README.md)
