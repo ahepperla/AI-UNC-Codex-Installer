@@ -6,7 +6,7 @@ Native Windows GUI installer (C# / WinForms) that configures ChatGPT Desktop and
 
 ---
 
-## Quick Start
+## Quick Start 
 
 1. Download `AI-UNC-ChatGPT-Installer-Windows.exe` from **Releases** and double-click it.
 2. Paste your UNC Azure OpenAI API key.
