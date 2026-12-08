@@ -1,143 +1,93 @@
 # AI @ UNC ChatGPT Installer for Mac
 
-This is the macOS version of the UNC ChatGPT setup tool. It is a native SwiftUI app for macOS 14 or newer, and it configures Codex under the hood.
+Native SwiftUI installer for **Apple Silicon Macs (macOS 14+)** that configures ChatGPT Desktop and Codex CLI for UNC's managed Azure OpenAI endpoint.
 
-## Run The Release
+> **Prerequisite:** Have your UNC Azure OpenAI API key ready before starting.
 
-Download `AI-UNC-ChatGPT-Installer-AppleSilicon.zip` from Releases, unzip it, and open `AI @ UNC ChatGPT Installer.app`.
+---
 
-## Build From Source
+## Quick Start
 
-1. Open `AI-UNC-ChatGPT-Installer.xcodeproj`.
-2. Select the `AI @ UNC ChatGPT Installer` scheme.
-3. Choose a local signing identity if Xcode asks.
-4. Build and run.
+1. Download `AI-UNC-ChatGPT-Installer-AppleSilicon.zip` from **Releases** and unzip it.
+2. Open `AI @ UNC ChatGPT Installer.app`.
+3. Paste your UNC Azure OpenAI API key and keep the recommended model (`gpt-6.1-sol`, `medium` reasoning) unless you need another approved model.
+4. Click **Run Recommended Setup**.
+   - The app saves your key, backs up any existing `config.toml`, writes the UNC config, and tests the live UNC endpoint before marking setup complete.
+5. On the **Finish** screen, install or open **ChatGPT Desktop** (recommended) or **Codex CLI** (optional).
+6. Click **Finish**. By default, the app asks whether you want to save a setup receipt, opens ChatGPT Desktop (without creating an empty project entry), and moves the installer `.app` to Trash if macOS allows it.
 
-The project uses SwiftUI, Security.framework, Foundation, and AppKit. Local development builds use ad-hoc signing.
+> **Expected macOS notification:** On first setup, macOS may show a one-time *"Background Items Added"* notification. This is normal—it is the per-user login item (`edu.unc.codex.env`) that loads `UNC_AZURE_API_KEY` from your Keychain when you sign in.
 
-## Setup Flow
+---
 
-The first-run flow is:
+## Replacing an API Key
 
-1. Welcome
-2. Configure API key
-3. Back up old config
-4. Write new config
-5. Test connection
-6. Finish
+1. Open `AI @ UNC ChatGPT Installer.app` (it opens to the **Dashboard** once configured).
+2. Click **Reconfigure API Key** (or **Run Recommended Setup** in the header) and paste the new key.
+3. Finish the guided check.
+4. **Quit (`Cmd-Q`) and reopen ChatGPT Desktop** so it picks up the updated environment variable—no logout or reboot is required.
+   - For Terminal sessions using Codex CLI, either open Codex CLI from the installer's **Open Codex CLI** button (which reads Keychain directly) or quit (`Cmd-Q`) and reopen Terminal.
 
-Setup is not marked complete unless the endpoint test succeeds. ChatGPT Desktop and Codex CLI installation options appear only after the UNC config is written and tested.
+---
 
-## What The App Changes
+## Reset & Uninstall Options (Dashboard)
 
-- Respects `CODEX_HOME` when that environment variable is visible to the app.
-- Uses `~/.codex` when `CODEX_HOME` is not set.
-- Sets `~/Documents/ChatGPT` as the default project parent path for new installs without creating a ChatGPT Desktop project.
-- Uses `~/Documents/Codex` when it already exists, otherwise `~/Documents/ChatGPT`; these are parent folders, not automatic ChatGPT Desktop projects.
-- Removes the old empty `~/Documents/Codex/ChatGPT` project folder if a previous installer run created it and it has no files.
-- Saves a custom project parent path when the user changes it.
-- Stores the API key in macOS Keychain by default.
-- Backs up the existing `<Codex home>/config.toml`.
-- Writes a fresh Codex config with `env_key = "UNC_AZURE_API_KEY"`.
-- Defaults to `gpt-6.1-sol` with `medium` reasoning, the standard/default Codex effort.
-- Shows a short, task-oriented description for every model and reasoning choice.
-- Offers `none` through `xhigh` for `gpt-6.1-sol` and `low`, `medium`, and `high` for `gpt-6-luna`.
-- Offers `low`, `medium`, `high`, `xhigh`, and `ultra` for `gpt-5.6-sol` and `gpt-5.6-terra`; offers `low` through `xhigh` for `gpt-5.6-luna` and the other verified earlier reasoning models.
-- Keeps `max` out of the installer because ChatGPT Desktop hides it by default, while preserving `max` in the generated catalog where the model supports it.
-- Offers only approved Codex text/code deployments. Image, embedding, and audio deployments are intentionally excluded.
-- Omits `model_reasoning_effort` for alternate models unless their supported values are known.
-- When Codex is available, writes `<Codex home>/unc/model-catalog.json` by filtering Codex's current model catalog and points `model_catalog_json` at it so Codex shows only approved UNC models.
-- Preserves each current Codex catalog entry's supported reasoning levels, using installer fallbacks only for synthesized approved entries.
-- Adds approved GPT-6 and `gpt-5.6` entries to the filtered catalog when the local Codex catalog has not caught up yet.
-- Creates `~/Library/LaunchAgents/edu.unc.codex.env.plist`.
-- Creates `<Codex home>/unc/load_unc_codex_env.sh`.
-- Tests `https://azureaiapi.cloud.unc.edu/openai/v1/responses`.
-- Saves a setup receipt and diagnostics under `<Codex home>/unc`.
-- Records the installer version/build date in receipts and diagnostics.
+All maintenance tools live under **Maintenance and Removal** on the Dashboard and never delete project parent folders or user files:
 
-## ChatGPT And Codex Installation
+- **Reload LaunchAgent:** Refreshes the helper script and reloads `UNC_AZURE_API_KEY` from Keychain into the live GUI environment.
+- **Rewrite Codex Config:** Backs up the current `config.toml` and rewrites the recommended UNC configuration.
+- **Uninstall Desktop / Uninstall CLI:** Removes `ChatGPT.app` / `Codex.app` (only from `/Applications` or `~/Applications`) or standalone `~/.local/bin/codex`.
+- **Reset and Restore:** Backs up the current config, restores a backup you choose, deletes the Keychain item, unloads/removes the LaunchAgent and helper script, and clears the GUI environment variable.
+- **Uninstall UNC Setup:** Removes the Keychain key, LaunchAgent files, `<Codex home>/unc/` support files, restores (or archives) `config.toml`, and removes detected Desktop/CLI installs from safe known locations.
 
-The app finishes UNC configuration first. The final screen then offers ChatGPT Desktop and Codex CLI actions.
-
-- Install ChatGPT Desktop for Apple Silicon.
-- Install or reinstall Codex CLI.
-- Open ChatGPT Desktop when it is detected.
-- Open Codex CLI when it is detected.
-- Open the configured project parent folder.
-
-The desktop installer downloads the ChatGPT DMG, mounts it, copies `ChatGPT.app` into `/Applications` when possible or `~/Applications` otherwise, and unmounts the disk image. If the direct DMG download fails, the app opens the official ChatGPT download page instead.
-
-The CLI installer uses the standalone Codex shell installer and prevents Codex from launching in the middle of setup.
-
-Before a ChatGPT Desktop or Codex CLI install starts, the app warns the user that it can take a few minutes and that the installer should stay open.
-
-## Finish Behavior
-
-The finish screen has a dedicated `Finish` button. By default, clicking it tries to move the installer app to Trash, opens ChatGPT Desktop, and does not send a workspace path to the app, so a new desktop install does not get an automatic project entry.
-
-Users can turn off the ChatGPT Desktop launch checkbox, open ChatGPT Desktop from the finish screen, or open the configured project parent folder when they want to add a project. If macOS blocks cleanup because the app is running from a read-only or translocated location, setup still finishes and the app quits cleanly.
-
-## Security Notes
-
-Default setup keeps the API key out of `config.toml`.
-
-- Keychain service: `UNC_AZURE_API_KEY`
-- Account: current macOS username
-- Codex config setting: `env_key = "UNC_AZURE_API_KEY"`
-
-The app includes an advanced plaintext fallback:
-
-```toml
-experimental_bearer_token = "<USER_KEY>"
-```
-
-Use that only for support cases where Keychain or LaunchAgent behavior cannot work.
-
-## LaunchAgent Behavior
-
-The LaunchAgent is installed at:
-
-```text
-~/Library/LaunchAgents/edu.unc.codex.env.plist
-```
-
-It runs:
-
-```text
-<Codex home>/unc/load_unc_codex_env.sh
-```
-
-During setup or key replacement, the app updates the live GUI `launchd` environment immediately, refreshes the Keychain ACL for `/usr/bin/security`, and kickstarts or reloads the LaunchAgent so newly opened or restarted (`Cmd-Q`) apps pick up the new key without logging out or rebooting. On login or reload, the helper script reads the current key from Keychain and runs:
-
-```sh
-/bin/launchctl setenv UNC_AZURE_API_KEY "$KEY"
-```
-
-Terminal windows that were already open before setup may not inherit the new environment. When the app opens Codex CLI, it reads the Keychain item directly for that Terminal session and exports `UNC_AZURE_API_KEY` before starting Codex.
+---
 
 ## Troubleshooting
 
-- If ChatGPT Desktop or Codex CLI is not detected, use the desktop download button or install Codex CLI manually from the final screen.
-- If Codex CLI installation fails, expand `Install Details` and read the command output.
-- If Keychain storage fails, confirm the user is in a normal macOS login session.
-- If the LaunchAgent is not loaded, use the dashboard reload action.
-- If the endpoint test fails with authentication, replace the API key.
-- If the endpoint test fails with model or endpoint errors, confirm the selected UNC deployment supports the Responses API.
+- **Endpoint test fails with 401/403:** Click **Reconfigure API Key** and verify you pasted the full UNC Azure OpenAI key.
+- **Endpoint test fails with 404:** Confirm the selected model deployment is active on UNC's Responses API endpoint.
+- **ChatGPT Desktop still uses an old key:** Press **`Cmd-Q`** to fully quit ChatGPT Desktop and reopen it. You can also run **Run Diagnostics** on the Dashboard—it checks whether `launchctl getenv UNC_AZURE_API_KEY` matches Keychain.
+- **Keychain owner error across different builds:** If switching between an ad-hoc development build and a Developer ID build fails to update Keychain, open **Keychain Access**, delete the `UNC_AZURE_API_KEY` entry in your `login` keychain, and re-run setup.
+- **Codex CLI install fails:** Expand **Install Details** to inspect command output, or install Codex manually from `https://openai.com/codex/`.
+- **Need support:** Use **Copy Report** or **Send Support Report** in the Diagnostics panel. Reports omit your API key.
 
-## Reset Options
+---
 
-`Reset Codex Config` backs up the current config before writing the recommended UNC config again.
+## Technical & Security Details
 
-`Reset Everything` is for support cases. It backs up the current config, restores a selected backup, deletes the Keychain item, unloads and removes the LaunchAgent, removes the helper script, and clears the GUI login environment variable.
+### Security Model
+- **Runs without administrator privileges** and does not require a system daemon; all changes are scoped to the current macOS user.
+- **API key storage (default):** Stored in the user's `login` Keychain (`kSecClassGenericPassword`, service `UNC_AZURE_API_KEY`, account `NSUserName()`) with an ACL trusting the installer and `/usr/bin/security`. The key is **not** written to `config.toml`, logs, setup receipts, or diagnostic reports.
+- **Plaintext fallback (advanced):** Optionally writes `experimental_bearer_token = "<USER_KEY>"` directly to `config.toml` with `0600` permissions (atomic write). Intended only for support cases where Keychain/LaunchAgent cannot be used.
+- **Why not App Sandbox:** Setup writes to `~/.codex` (or `CODEX_HOME`), `~/Library/LaunchAgents`, and `launchd`'s user GUI environment, which App Sandbox disallows without a privileged helper architecture.
 
-`Uninstall Desktop`, `Uninstall CLI`, and `Uninstall All` are dashboard actions for removal. Uninstall All removes UNC credentials, LaunchAgent files, installer support files, and restores or removes the active Codex config. It also tries to remove ChatGPT Desktop and Codex CLI from safe known install locations.
+### LaunchAgent & Live Environment Updates
+- **Plist:** `~/Library/LaunchAgents/edu.unc.codex.env.plist` (`0644`, label `edu.unc.codex.env`, `RunAtLoad = true`)
+- **Helper script:** `<Codex home>/unc/load_unc_codex_env.sh` (`0700`)
+- On login or reload, the helper script reads `UNC_AZURE_API_KEY` from Keychain via `/usr/bin/security find-generic-password` and runs:
+  ```sh
+  /bin/launchctl setenv UNC_AZURE_API_KEY "$KEY"
+  ```
+- During setup or key replacement, the installer updates `launchd` immediately via `launchctl setenv`, syncs its own process environment, kickstarts (`launchctl kickstart -k`) or cleanly reloads the LaunchAgent, and verifies `launchctl getenv UNC_AZURE_API_KEY` matches the new key.
 
-Reset does not delete project parent folders or user files.
+### Files Written & External Endpoints
+- **Codex home:** `$CODEX_HOME` if visible to the app, otherwise `~/.codex`
+- **Config & backups:** `<Codex home>/config.toml` and `<Codex home>/config.toml.backup.<yyyyMMdd_HHmmss>.<uuid>`
+- **Filtered model catalog:** `<Codex home>/unc/model-catalog.json` (generated from `codex debug models`, restricted to approved UNC deployments; automatically populated after Desktop/CLI install if Codex wasn't present yet)
+- **LaunchAgent logs:** `<Codex home>/unc/launchagent.out.log` and `launchagent.err.log` (never log the key)
+- **Project parent preference:** Stored in `UserDefaults` (`~/Documents/Codex` if it already exists, otherwise `~/Documents/ChatGPT`; empty legacy `~/Documents/Codex/ChatGPT` is cleaned up if unused). Not passed to ChatGPT Desktop on launch.
+- **Network endpoints contacted:**
+  - UNC Responses API test: `https://azureaiapi.cloud.unc.edu/openai/v1/responses`
+  - Optional ChatGPT Desktop DMG (Apple Silicon): `https://persistent.oaistatic.com/codex-app-prod/ChatGPT.dmg` (fallback page: `https://chatgpt.com/download/`)
+  - Optional Codex CLI installer: `https://chatgpt.com/codex/install.sh` (run non-interactively with `CODEX_NON_INTERACTIVE=1 CI=1`)
 
-Reset Everything requires the user to select a config backup to restore.
+---
 
-## Distribution
+## Build & Distribution
 
-For a small pilot, archive the app in Xcode and distribute the signed `.app` through an internal UNC channel.
-
-For broader Mac distribution, sign and notarize with an Apple Developer ID certificate, then ship a DMG or managed software package. Do not enable App Sandbox unless the app is redesigned with a privileged helper or managed deployment profile.
+1. Open `Mac/AI-UNC-ChatGPT-Installer/AI-UNC-ChatGPT-Installer.xcodeproj` in Xcode (Swift 6.0, macOS 14.0+ deployment target).
+2. Select the `AI @ UNC ChatGPT Installer` scheme and build (`Release`, `arm64`).
+   - Frameworks used: `SwiftUI`, `AppKit`, `Foundation`, `Security` (no external dependencies).
+3. **Code signing & notarization:**
+   - Local builds use ad-hoc signing (`CODE_SIGN_IDENTITY = "-"`), which runs locally without warnings but triggers macOS Gatekeeper popups when downloaded on other Macs.
+   - For distribution to other users without Gatekeeper warnings, sign the `.app` with a **Developer ID Application** certificate (`--options runtime --timestamp`), notarize via `xcrun notarytool`, staple the ticket via `xcrun stapler`, and package as `AI-UNC-ChatGPT-Installer-AppleSilicon.zip` (or a DMG/MDM package).
