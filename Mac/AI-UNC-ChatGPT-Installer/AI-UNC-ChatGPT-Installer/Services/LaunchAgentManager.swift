@@ -31,10 +31,6 @@ final class LaunchAgentManager: @unchecked Sendable {
         self.runner = runner
     }
 
-    var codexHomeDescription: String {
-        codexHome.description
-    }
-
     var supportDirectory: URL {
         codexHome.directoryURL.appendingPathComponent("unc", isDirectory: true)
     }
@@ -45,20 +41,19 @@ final class LaunchAgentManager: @unchecked Sendable {
 
     var launchAgentsDirectory: URL {
         fileManager.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library", isDirectory: true)
-            .appendingPathComponent("LaunchAgents", isDirectory: true)
+            .appendingPathComponent("Library/LaunchAgents", isDirectory: true)
     }
 
     var plistURL: URL {
         launchAgentsDirectory.appendingPathComponent("\(label).plist")
     }
 
-    func installFiles() throws {
+    @discardableResult
+    func installFiles() throws -> Bool {
         try fileManager.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
         try fileManager.createDirectory(at: launchAgentsDirectory, withIntermediateDirectories: true)
 
-        try helperScriptContents.write(to: helperScriptURL, atomically: true, encoding: .utf8)
-        try fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: helperScriptURL.path)
+        try writeIfChanged(Data(helperScriptContents.utf8), to: helperScriptURL, permissions: 0o700)
 
         let plist: [String: Any] = [
             "Label": label,
@@ -67,112 +62,105 @@ final class LaunchAgentManager: @unchecked Sendable {
             "StandardOutPath": supportDirectory.appendingPathComponent("launchagent.out.log").path,
             "StandardErrorPath": supportDirectory.appendingPathComponent("launchagent.err.log").path
         ]
-
-        let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
-        try data.write(to: plistURL, options: .atomic)
+        let plistData = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        return try writeIfChanged(plistData, to: plistURL, permissions: 0o644)
     }
 
-    func loadImmediately(apiKey: String? = nil) async -> LaunchAgentOperationResult {
+    func loadImmediately(apiKey: String? = nil, forceRebootstrap: Bool = false) async -> LaunchAgentOperationResult {
         guard fileManager.fileExists(atPath: plistURL.path) else {
             return LaunchAgentOperationResult(succeeded: false, message: "LaunchAgent plist is not installed.")
         }
 
-        let domain = guiDomain
-        var messages: [String] = []
+        let trimmed = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expectedKey = (trimmed?.isEmpty == false) ? trimmed : nil
 
         do {
-            _ = try? await runner.run(executable: "/bin/launchctl", arguments: ["bootout", domain, plistURL.path])
-
-            if let apiKey, !apiKey.isEmpty {
-                let setEnvironment = try await runner.run(executable: "/bin/launchctl", arguments: ["setenv", environmentKey, apiKey])
-                if !setEnvironment.succeeded {
-                    messages.append("launchctl setenv reported: \(setEnvironment.combinedOutput)")
-                }
+            if let expectedKey {
+                try await setGUIEnvironment(expectedKey)
             }
 
-            let bootstrap = try await runner.run(executable: "/bin/launchctl", arguments: ["bootstrap", domain, plistURL.path])
-            if !bootstrap.succeeded {
+            try await loadOrKickstartAgent(forceRebootstrap: forceRebootstrap)
+
+            var ready = await waitForReady(expectedValue: expectedKey)
+            if let expectedKey, ready.loaded, !ready.matches {
+                try await setGUIEnvironment(expectedKey)
+                ready = await waitForReady(expectedValue: expectedKey, timeoutSeconds: 3)
+            }
+
+            if ready.loaded && ready.matches {
+                if let value = ready.value { syncProcessEnvironment(value) }
                 return LaunchAgentOperationResult(
-                    succeeded: false,
-                    message: "LaunchAgent could not be loaded:\n\(bootstrap.combinedOutput)"
+                    succeeded: true,
+                    message: "LaunchAgent loaded and GUI environment variable is updated."
                 )
             }
 
-            let status = await waitForReady()
-            if status.loaded && status.environmentVariableSet {
-                return LaunchAgentOperationResult(succeeded: true, message: "LaunchAgent loaded and GUI environment variable is set.")
+            var failures: [String] = []
+            if !ready.loaded { failures.append("launchctl does not report \(label) as loaded.") }
+            if !ready.matches {
+                failures.append(
+                    expectedKey != nil
+                        ? "launchctl getenv did not match the updated \(environmentKey) value."
+                        : "launchctl getenv did not report \(environmentKey)."
+                )
             }
-
-            if !status.loaded {
-                messages.append("launchctl does not report \(label) as loaded.")
-            }
-            if !status.environmentVariableSet {
-                messages.append("launchctl getenv did not report \(environmentKey).")
-            }
-            return LaunchAgentOperationResult(succeeded: false, message: messages.joined(separator: "\n"))
+            return LaunchAgentOperationResult(succeeded: false, message: failures.joined(separator: "\n"))
         } catch {
             return LaunchAgentOperationResult(succeeded: false, message: error.localizedDescription)
         }
     }
 
-    func reload() async -> LaunchAgentOperationResult {
+    func reload(apiKey: String? = nil) async -> LaunchAgentOperationResult {
         do {
-            let unsetEnvironment = try await runner.run(
-                executable: "/bin/launchctl",
-                arguments: ["unsetenv", environmentKey]
-            )
-            guard unsetEnvironment.succeeded else {
-                return LaunchAgentOperationResult(
-                    succeeded: false,
-                    message: "Could not clear the existing GUI environment value before reloading:\n\(unsetEnvironment.combinedOutput)"
-                )
+            let plistChanged = try installFiles()
+            try await unsetGUIEnvironment()
+
+            let result = await loadImmediately(apiKey: nil, forceRebootstrap: plistChanged)
+            if result.succeeded { return result }
+
+            if let apiKey, !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return await loadImmediately(apiKey: apiKey, forceRebootstrap: false)
             }
-            return await loadImmediately()
+            return result
         } catch {
             return LaunchAgentOperationResult(succeeded: false, message: error.localizedDescription)
         }
     }
 
     func removeInstallation() async throws {
-        _ = try? await runner.run(executable: "/bin/launchctl", arguments: ["bootout", guiDomain, plistURL.path])
-        _ = try? await runner.run(executable: "/bin/launchctl", arguments: ["unsetenv", environmentKey])
-
-        if fileManager.fileExists(atPath: plistURL.path) {
-            try fileManager.removeItem(at: plistURL)
-        }
-
-        if fileManager.fileExists(atPath: helperScriptURL.path) {
-            try fileManager.removeItem(at: helperScriptURL)
+        await unloadIfLoaded()
+        _ = try? await unsetGUIEnvironment()
+        for url in [plistURL, helperScriptURL] where fileManager.fileExists(atPath: url.path) {
+            try fileManager.removeItem(at: url)
         }
     }
 
     func status() async -> LaunchAgentStatus {
-        let plistExists = fileManager.fileExists(atPath: plistURL.path)
-        let helperExists = fileManager.fileExists(atPath: helperScriptURL.path)
-        let loaded = await isLoaded()
-        let environmentSet = await isEnvironmentVariableSet()
+        async let loaded = isLoaded()
+        async let envValue = currentEnvironmentValue()
         return LaunchAgentStatus(
-            plistExists: plistExists,
-            helperScriptExists: helperExists,
-            loaded: loaded,
-            environmentVariableSet: environmentSet
+            plistExists: fileManager.fileExists(atPath: plistURL.path),
+            helperScriptExists: fileManager.fileExists(atPath: helperScriptURL.path),
+            loaded: await loaded,
+            environmentVariableSet: await envValue != nil
         )
     }
 
-    private var guiDomain: String {
-        "gui/\(getuid())"
+    func currentEnvironmentValue() async -> String? {
+        guard let result = try? await launchctl("getenv", environmentKey), result.succeeded else {
+            return nil
+        }
+        let value = result.standardOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
     }
+
+    private var guiDomain: String { "gui/\(getuid())" }
+    private var serviceTarget: String { "\(guiDomain)/\(label)" }
 
     private var helperScriptContents: String {
         """
         #!/bin/zsh
         set -eu
-
-        EXISTING="$(/bin/launchctl getenv \(environmentKey) 2>/dev/null || true)"
-        if [ -n "$EXISTING" ]; then
-          exit 0
-        fi
-        unset EXISTING
 
         KEY="$(/usr/bin/security find-generic-password -s "\(environmentKey)" -a "$(/usr/bin/id -un)" -w 2>/dev/null || true)"
         if [ -z "$KEY" ]; then
@@ -183,35 +171,108 @@ final class LaunchAgentManager: @unchecked Sendable {
         """
     }
 
-    private func isLoaded() async -> Bool {
-        guard fileManager.fileExists(atPath: "/bin/launchctl") else { return false }
-        guard let result = try? await runner.run(executable: "/bin/launchctl", arguments: ["print", "\(guiDomain)/\(label)"]) else {
-            return false
-        }
-        return result.succeeded
+    @discardableResult
+    private func writeIfChanged(_ data: Data, to url: URL, permissions: Int) throws -> Bool {
+        let changed = (try? Data(contentsOf: url)) != data
+        if changed { try data.write(to: url, options: .atomic) }
+        try fileManager.setAttributes([.posixPermissions: permissions], ofItemAtPath: url.path)
+        return changed
     }
 
-    private func isEnvironmentVariableSet() async -> Bool {
-        guard fileManager.fileExists(atPath: "/bin/launchctl") else { return false }
-        guard let result = try? await runner.run(executable: "/bin/launchctl", arguments: ["getenv", environmentKey]) else {
-            return false
-        }
-        return result.succeeded && !result.standardOutput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    private func launchctl(_ arguments: String...) async throws -> ProcessResult {
+        try await runner.run(executable: "/bin/launchctl", arguments: arguments)
     }
 
-    private func waitForReady(timeoutSeconds: TimeInterval = 45) async -> LaunchAgentStatus {
+    private func setGUIEnvironment(_ value: String) async throws {
+        let result = try await launchctl("setenv", environmentKey, value)
+        guard result.succeeded else {
+            throw LaunchAgentError.commandFailed("Could not update \(environmentKey) in the GUI environment:\n\(result.combinedOutput)")
+        }
+        syncProcessEnvironment(value)
+    }
+
+    private func unsetGUIEnvironment() async throws {
+        let result = try await launchctl("unsetenv", environmentKey)
+        syncProcessEnvironment(nil)
+        guard result.succeeded else {
+            throw LaunchAgentError.commandFailed("Could not clear \(environmentKey) from the GUI environment:\n\(result.combinedOutput)")
+        }
+    }
+
+    private func syncProcessEnvironment(_ value: String?) {
+        if let value, !value.isEmpty {
+            Darwin.setenv(environmentKey, value, 1)
+        } else {
+            Darwin.unsetenv(environmentKey)
+        }
+    }
+
+    private func loadOrKickstartAgent(forceRebootstrap: Bool) async throws {
+        let loaded = await isLoaded()
+        if loaded && !forceRebootstrap, (try await launchctl("kickstart", "-k", serviceTarget)).succeeded {
+            return
+        }
+
+        if loaded { await unloadIfLoaded() }
+
+        _ = try? await launchctl("enable", serviceTarget)
+        let bootstrap = try await launchctl("bootstrap", guiDomain, plistURL.path)
+        if bootstrap.succeeded { return }
+
+        if await isLoaded(), (try await launchctl("kickstart", "-k", serviceTarget)).succeeded {
+            return
+        }
+
+        throw LaunchAgentError.commandFailed("LaunchAgent could not be loaded:\n\(bootstrap.combinedOutput)")
+    }
+
+    private func unloadIfLoaded() async {
+        guard await isLoaded() else { return }
+        _ = try? await launchctl("bootout", serviceTarget)
+        if await waitUntilUnloaded(timeoutSeconds: 3) { return }
+        if fileManager.fileExists(atPath: plistURL.path) {
+            _ = try? await launchctl("bootout", guiDomain, plistURL.path)
+            _ = await waitUntilUnloaded(timeoutSeconds: 2)
+        }
+    }
+
+    private func waitUntilUnloaded(timeoutSeconds: TimeInterval) async -> Bool {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
-        var latest = await status()
-
         while Date() < deadline {
-            if latest.loaded && latest.environmentVariableSet {
-                return latest
-            }
-
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            latest = await status()
+            if !(await isLoaded()) { return true }
+            try? await Task.sleep(nanoseconds: 100_000_000)
         }
+        return !(await isLoaded())
+    }
 
-        return latest
+    private func isLoaded() async -> Bool {
+        (try? await launchctl("print", serviceTarget))?.succeeded == true
+    }
+
+    private func waitForReady(
+        expectedValue: String?,
+        timeoutSeconds: TimeInterval = 10
+    ) async -> (loaded: Bool, value: String?, matches: Bool) {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while true {
+            async let loaded = isLoaded()
+            async let value = currentEnvironmentValue()
+            let isLoadedNow = await loaded
+            let valueNow = await value
+            let matches = expectedValue.map { valueNow == $0 } ?? (valueNow != nil)
+            if (isLoadedNow && matches) || Date() >= deadline {
+                return (isLoadedNow, valueNow, matches)
+            }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+    }
+}
+
+private enum LaunchAgentError: LocalizedError {
+    case commandFailed(String)
+    var errorDescription: String? {
+        switch self {
+        case .commandFailed(let message): return message
+        }
     }
 }

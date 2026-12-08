@@ -8,15 +8,12 @@ final class WorkspaceManager: @unchecked Sendable {
     init(fileManager: FileManager = .default, defaults: UserDefaults = .standard) {
         self.fileManager = fileManager
         self.defaults = defaults
-        migrateStaleChildWorkspace()
+        _ = normalizedSavedWorkspaceURL()
+        removeStaleEmptyChildWorkspace()
     }
 
     var defaultWorkspaceURL: URL {
-        if isExistingDirectory(legacyCodexWorkspaceURL) {
-            return legacyCodexWorkspaceURL
-        }
-
-        return preferredChatGPTWorkspaceURL
+        isExistingDirectory(legacyCodexWorkspaceURL) ? legacyCodexWorkspaceURL : preferredChatGPTWorkspaceURL
     }
 
     var preferredChatGPTWorkspaceURL: URL {
@@ -34,18 +31,7 @@ final class WorkspaceManager: @unchecked Sendable {
     }
 
     var workspaceURL: URL {
-        guard let path = defaults.string(forKey: workspacePathKey),
-              !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return defaultWorkspaceURL
-        }
-
-        let savedURL = URL(fileURLWithPath: NSString(string: path).expandingTildeInPath, isDirectory: true)
-        let normalizedURL = normalizedWorkspaceURL(savedURL)
-        if normalizedURL.path != savedURL.standardizedFileURL.path {
-            defaults.set(normalizedURL.path, forKey: workspacePathKey)
-            removeStaleEmptyChildWorkspace()
-        }
-        return normalizedURL
+        normalizedSavedWorkspaceURL() ?? defaultWorkspaceURL
     }
 
     func setWorkspaceURL(_ url: URL) {
@@ -63,9 +49,24 @@ final class WorkspaceManager: @unchecked Sendable {
     }
 
     func isLegacyCodexWorkspace(_ url: URL) -> Bool {
-        let workspacePath = url.standardizedFileURL.path
+        let standardized = url.standardizedFileURL
         let legacyPath = legacyCodexWorkspaceURL.standardizedFileURL.path
-        return workspacePath == legacyPath || url.standardizedFileURL.deletingLastPathComponent().path == legacyPath
+        return standardized.path == legacyPath || standardized.deletingLastPathComponent().path == legacyPath
+    }
+
+    private func normalizedSavedWorkspaceURL() -> URL? {
+        guard let path = defaults.string(forKey: workspacePathKey),
+              !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+
+        let savedURL = URL(fileURLWithPath: NSString(string: path).expandingTildeInPath, isDirectory: true)
+        let normalizedURL = normalizedWorkspaceURL(savedURL)
+        if normalizedURL.path != savedURL.standardizedFileURL.path {
+            defaults.set(normalizedURL.path, forKey: workspacePathKey)
+            removeStaleEmptyChildWorkspace()
+        }
+        return normalizedURL
     }
 
     private func isExistingDirectory(_ url: URL) -> Bool {
@@ -76,25 +77,7 @@ final class WorkspaceManager: @unchecked Sendable {
     private func normalizedWorkspaceURL(_ url: URL) -> URL {
         let standardizedURL = url.standardizedFileURL
         let oldChildDefaultURL = legacyCodexWorkspaceURL.appendingPathComponent("ChatGPT", isDirectory: true).standardizedFileURL
-
-        if standardizedURL.path == oldChildDefaultURL.path {
-            return legacyCodexWorkspaceURL.standardizedFileURL
-        }
-
-        return standardizedURL
-    }
-
-    private func migrateStaleChildWorkspace() {
-        if let path = defaults.string(forKey: workspacePathKey),
-           !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let savedURL = URL(fileURLWithPath: NSString(string: path).expandingTildeInPath, isDirectory: true)
-            let normalizedURL = normalizedWorkspaceURL(savedURL)
-            if normalizedURL.path != savedURL.standardizedFileURL.path {
-                defaults.set(normalizedURL.path, forKey: workspacePathKey)
-            }
-        }
-
-        removeStaleEmptyChildWorkspace()
+        return standardizedURL.path == oldChildDefaultURL.path ? legacyCodexWorkspaceURL.standardizedFileURL : standardizedURL
     }
 
     private func removeStaleEmptyChildWorkspace() {

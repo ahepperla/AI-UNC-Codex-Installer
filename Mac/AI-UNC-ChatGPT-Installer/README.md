@@ -107,7 +107,7 @@ It runs:
 <Codex home>/unc/load_unc_codex_env.sh
 ```
 
-During setup, the app seeds the current GUI environment directly from the key the user just entered. On later loads, the helper script reads the key from Keychain only if the environment variable is not already set, then runs:
+During setup or key replacement, the app updates the live GUI `launchd` environment immediately, refreshes the Keychain ACL for `/usr/bin/security`, and kickstarts or reloads the LaunchAgent so newly opened or restarted (`Cmd-Q`) apps pick up the new key without logging out or rebooting. On login or reload, the helper script reads the current key from Keychain and runs:
 
 ```sh
 /bin/launchctl setenv UNC_AZURE_API_KEY "$KEY"

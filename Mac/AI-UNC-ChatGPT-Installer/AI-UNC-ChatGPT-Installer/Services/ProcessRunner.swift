@@ -5,9 +5,7 @@ struct ProcessResult: Sendable {
     let standardOutput: String
     let standardError: String
 
-    var succeeded: Bool {
-        terminationStatus == 0
-    }
+    var succeeded: Bool { terminationStatus == 0 }
 
     var combinedOutput: String {
         [standardOutput, standardError]
@@ -34,71 +32,84 @@ final class ProcessRunner: @unchecked Sendable {
         arguments: [String] = [],
         environment: [String: String]? = nil
     ) async throws -> ProcessResult {
-        try await Task.detached(priority: .utility) {
-            guard FileManager.default.fileExists(atPath: executable) else {
-                throw ProcessRunnerError.executableMissing(executable)
-            }
+        guard FileManager.default.isExecutableFile(atPath: executable) else {
+            throw ProcessRunnerError.executableMissing(executable)
+        }
 
+        return try await withCheckedThrowingContinuation { continuation in
             let process = Process()
             process.executableURL = URL(fileURLWithPath: executable)
             process.arguments = arguments
-            if let environment {
-                process.environment = environment
+            if let environment { process.environment = environment }
+
+            let stdoutPipe = Pipe()
+            let stderrPipe = Pipe()
+            process.standardOutput = stdoutPipe
+            process.standardError = stderrPipe
+
+            let stdoutBox = LockedBox(Data())
+            let stderrBox = LockedBox(Data())
+            let statusBox = LockedBox<Int32>(-1)
+            let group = DispatchGroup()
+            let ioQueue = DispatchQueue.global(qos: .utility)
+
+            group.enter()
+            process.terminationHandler = { finished in
+                statusBox.set(finished.terminationStatus)
+                group.leave()
             }
 
-            let output = PipeCollector()
-            let error = PipeCollector()
-            process.standardOutput = output.pipe
-            process.standardError = error.pipe
-            output.start()
-            error.start()
+            do {
+                try process.run()
+            } catch {
+                process.terminationHandler = nil
+                for handle in [stdoutPipe.fileHandleForReading, stdoutPipe.fileHandleForWriting,
+                               stderrPipe.fileHandleForReading, stderrPipe.fileHandleForWriting] {
+                    try? handle.close()
+                }
+                group.leave()
+                continuation.resume(throwing: error)
+                return
+            }
 
-            try process.run()
-            process.waitUntilExit()
+            try? stdoutPipe.fileHandleForWriting.close()
+            try? stderrPipe.fileHandleForWriting.close()
 
-            output.stop()
-            error.stop()
+            drain(stdoutPipe.fileHandleForReading, into: stdoutBox, group: group, queue: ioQueue)
+            drain(stderrPipe.fileHandleForReading, into: stderrBox, group: group, queue: ioQueue)
 
-            return ProcessResult(
-                terminationStatus: process.terminationStatus,
-                standardOutput: output.stringValue,
-                standardError: error.stringValue
-            )
-        }.value
+            group.notify(queue: ioQueue) {
+                continuation.resume(returning: ProcessResult(
+                    terminationStatus: statusBox.get(),
+                    standardOutput: String(data: stdoutBox.get(), encoding: .utf8) ?? "",
+                    standardError: String(data: stderrBox.get(), encoding: .utf8) ?? ""
+                ))
+            }
+        }
+    }
+
+    private func drain(_ handle: FileHandle, into box: LockedBox<Data>, group: DispatchGroup, queue: DispatchQueue) {
+        let boxHandle = SendableHandle(handle)
+        group.enter()
+        queue.async {
+            defer {
+                try? boxHandle.handle.close()
+                group.leave()
+            }
+            box.set((try? boxHandle.handle.readToEnd()) ?? Data())
+        }
     }
 }
 
-private final class PipeCollector: @unchecked Sendable {
-    let pipe = Pipe()
-
+private final class LockedBox<Value>: @unchecked Sendable {
     private let lock = NSLock()
-    private var data = Data()
+    private var value: Value
+    init(_ value: Value) { self.value = value }
+    func set(_ newValue: Value) { lock.lock(); value = newValue; lock.unlock() }
+    func get() -> Value { lock.lock(); defer { lock.unlock() }; return value }
+}
 
-    var stringValue: String {
-        lock.lock()
-        defer { lock.unlock() }
-        return String(data: data, encoding: .utf8) ?? ""
-    }
-
-    func start() {
-        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let chunk = handle.availableData
-            guard !chunk.isEmpty else { return }
-            self?.append(chunk)
-        }
-    }
-
-    func stop() {
-        pipe.fileHandleForReading.readabilityHandler = nil
-        let remaining = pipe.fileHandleForReading.readDataToEndOfFile()
-        if !remaining.isEmpty {
-            append(remaining)
-        }
-    }
-
-    private func append(_ chunk: Data) {
-        lock.lock()
-        data.append(chunk)
-        lock.unlock()
-    }
+private final class SendableHandle: @unchecked Sendable {
+    let handle: FileHandle
+    init(_ handle: FileHandle) { self.handle = handle }
 }

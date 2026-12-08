@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 
 struct CodexInstallResult: Sendable {
@@ -9,14 +10,11 @@ struct CodexInstallResult: Sendable {
 
 enum CodexInstallerError: LocalizedError {
     case commandFailed(String)
-    case appBundleMissing(String)
 
     var errorDescription: String? {
         switch self {
         case .commandFailed(let message):
             return message
-        case .appBundleMissing(let path):
-            return "The desktop app was not found in the mounted disk image at \(path)."
         }
     }
 }
@@ -26,8 +24,6 @@ final class CodexInstaller: @unchecked Sendable {
     static let officialDesktopDownloadURL = URL(string: "https://chatgpt.com/download/")!
     static let appleSiliconDMGURL = URL(string: "https://persistent.oaistatic.com/codex-app-prod/ChatGPT.dmg")!
     static let standaloneCLIInstallerURL = URL(string: "https://chatgpt.com/codex/install.sh")!
-
-    private static let desktopAppBundleNames = ["ChatGPT.app", "Codex.app"]
 
     private let runner: ProcessRunner
     private let fileManager: FileManager
@@ -53,9 +49,7 @@ final class CodexInstaller: @unchecked Sendable {
             let workDirectory = fileManager.temporaryDirectory
                 .appendingPathComponent("ai-unc-chatgpt-cli-installer-\(UUID().uuidString)", isDirectory: true)
             try fileManager.createDirectory(at: workDirectory, withIntermediateDirectories: true)
-            defer {
-                try? fileManager.removeItem(at: workDirectory)
-            }
+            defer { try? fileManager.removeItem(at: workDirectory) }
             let installerURL = workDirectory.appendingPathComponent("install-codex.sh")
 
             let download = try await runner.run(
@@ -63,6 +57,8 @@ final class CodexInstaller: @unchecked Sendable {
                 arguments: [
                     "--fail",
                     "--location",
+                    "--connect-timeout", "30",
+                    "--max-time", "180",
                     "--retry", "2",
                     "--output", installerURL.path,
                     Self.standaloneCLIInstallerURL.absoluteString
@@ -140,27 +136,34 @@ final class CodexInstaller: @unchecked Sendable {
             await progress(message)
         }
 
-        func openFallbackPage() async {
+        func finishWithFallback(_ message: String) async -> CodexInstallResult {
+            await detachDiskImage(at: mountedPath)
+            mountedPath = nil
             await MainActor.run {
                 _ = NSWorkspace.shared.open(Self.officialDesktopDownloadURL)
             }
+            await record(message)
+            return CodexInstallResult(installed: false, openedInstallPage: true, messages: messages)
         }
 
         await record("Preparing ChatGPT Desktop installer.")
 
-        guard await isAppleSiliconMac() else {
-            await openFallbackPage()
-            await record("Automatic desktop install supports Apple Silicon Macs only. Opened the official ChatGPT download page.")
-            return CodexInstallResult(installed: false, openedInstallPage: true, messages: messages)
+        guard isAppleSiliconMac() else {
+            return await finishWithFallback(
+                "Automatic desktop install supports Apple Silicon Macs only. Opened the official ChatGPT download page."
+            )
+        }
+
+        if let runningApp = await runningDesktopAppDescription() {
+            await record("\(runningApp) is currently open. Quit it, then run Install ChatGPT Desktop again.")
+            return CodexInstallResult(installed: false, openedInstallPage: false, messages: messages)
         }
 
         do {
             let workDirectory = fileManager.temporaryDirectory
                 .appendingPathComponent("ai-unc-codex-installer-\(UUID().uuidString)", isDirectory: true)
             try fileManager.createDirectory(at: workDirectory, withIntermediateDirectories: true)
-            defer {
-                try? fileManager.removeItem(at: workDirectory)
-            }
+            defer { try? fileManager.removeItem(at: workDirectory) }
             let dmgURL = workDirectory.appendingPathComponent("ChatGPT.dmg")
 
             await record("Downloading ChatGPT Desktop for Apple Silicon.")
@@ -169,15 +172,15 @@ final class CodexInstaller: @unchecked Sendable {
                 arguments: [
                     "--fail",
                     "--location",
+                    "--connect-timeout", "30",
+                    "--max-time", "600",
                     "--retry", "2",
                     "--output", dmgURL.path,
                     Self.appleSiliconDMGURL.absoluteString
                 ]
             )
             guard download.succeeded else {
-                await openFallbackPage()
-                await record("ChatGPT Desktop download failed. Opened the official download page.")
-                return CodexInstallResult(installed: false, openedInstallPage: true, messages: messages)
+                return await finishWithFallback("ChatGPT Desktop download failed. Opened the official download page.")
             }
 
             await record("Mounting ChatGPT disk image.")
@@ -186,26 +189,23 @@ final class CodexInstaller: @unchecked Sendable {
                 arguments: ["attach", dmgURL.path, "-nobrowse", "-readonly", "-plist"]
             )
             guard attach.succeeded, let mountPoint = mountPoint(from: attach.standardOutput) else {
-                await openFallbackPage()
-                await record("ChatGPT disk image could not be mounted. Opened the official download page.")
-                return CodexInstallResult(installed: false, openedInstallPage: true, messages: messages)
+                return await finishWithFallback("ChatGPT disk image could not be mounted. Opened the official download page.")
             }
             mountedPath = mountPoint
 
             guard let sourceAppURL = findDesktopApp(in: URL(fileURLWithPath: mountPoint, isDirectory: true)) else {
-                await detachDiskImage(at: mountedPath)
-                await openFallbackPage()
-                await record("ChatGPT.app was not found in the disk image. Opened the official download page.")
-                return CodexInstallResult(installed: false, openedInstallPage: true, messages: messages)
+                return await finishWithFallback("ChatGPT.app was not found in the disk image. Opened the official download page.")
             }
 
-            let targetURL = preferredApplicationsDirectory().appendingPathComponent(sourceAppURL.lastPathComponent, isDirectory: true)
             if let runningApp = await runningDesktopAppDescription() {
                 await detachDiskImage(at: mountedPath)
+                mountedPath = nil
                 await record("\(runningApp) is currently open. Quit it, then run Install ChatGPT Desktop again.")
                 return CodexInstallResult(installed: false, openedInstallPage: false, messages: messages)
             }
 
+            let targetURL = preferredApplicationsDirectory()
+                .appendingPathComponent(sourceAppURL.lastPathComponent, isDirectory: true)
             await record("Installing \(sourceAppURL.lastPathComponent) to \(targetURL.deletingLastPathComponent().path).")
             try await copyAppBundle(from: sourceAppURL, to: targetURL)
 
@@ -215,10 +215,9 @@ final class CodexInstaller: @unchecked Sendable {
             await record("ChatGPT Desktop was installed at \(targetURL.path).")
             return CodexInstallResult(installed: true, openedInstallPage: false, messages: messages)
         } catch {
-            await detachDiskImage(at: mountedPath)
-            await openFallbackPage()
-            await record("Automatic desktop install did not complete: \(error.localizedDescription). Opened the official download page.")
-            return CodexInstallResult(installed: false, openedInstallPage: true, messages: messages)
+            return await finishWithFallback(
+                "Automatic desktop install did not complete: \(error.localizedDescription). Opened the official download page."
+            )
         }
     }
 
@@ -226,11 +225,19 @@ final class CodexInstaller: @unchecked Sendable {
         "'\(value.replacingOccurrences(of: "'", with: "'\\''"))'"
     }
 
-    private func isAppleSiliconMac() async -> Bool {
-        guard let result = try? await runner.run(executable: "/usr/bin/uname", arguments: ["-m"]) else {
-            return false
+    private func isAppleSiliconMac() -> Bool {
+        #if arch(arm64)
+        return true
+        #else
+        for key in ["hw.optional.arm64", "sysctl.proc_translated"] {
+            var flag: Int32 = 0
+            var size = MemoryLayout<Int32>.size
+            if sysctlbyname(key, &flag, &size, nil, 0) == 0, flag == 1 {
+                return true
+            }
         }
-        return result.standardOutput.trimmingCharacters(in: .whitespacesAndNewlines) == "arm64"
+        return false
+        #endif
     }
 
     private func mountPoint(from plistText: String) -> String? {
@@ -245,7 +252,7 @@ final class CodexInstaller: @unchecked Sendable {
     }
 
     private func findDesktopApp(in mountURL: URL) -> URL? {
-        for appBundleName in Self.desktopAppBundleNames {
+        for appBundleName in CodexLocator.desktopAppBundleNames {
             let directURL = mountURL.appendingPathComponent(appBundleName, isDirectory: true)
             if fileManager.fileExists(atPath: directURL.path) {
                 return directURL
@@ -260,7 +267,7 @@ final class CodexInstaller: @unchecked Sendable {
             return nil
         }
 
-        for case let url as URL in enumerator where Self.desktopAppBundleNames.contains(url.lastPathComponent) {
+        for case let url as URL in enumerator where CodexLocator.desktopAppBundleNames.contains(url.lastPathComponent) {
             return url
         }
 
@@ -329,7 +336,7 @@ final class CodexInstaller: @unchecked Sendable {
                 }
 
                 if let bundleURL = application.bundleURL,
-                   Self.desktopAppBundleNames.contains(bundleURL.lastPathComponent) {
+                   CodexLocator.desktopAppBundleNames.contains(bundleURL.lastPathComponent) {
                     return true
                 }
 
@@ -343,6 +350,10 @@ final class CodexInstaller: @unchecked Sendable {
 
     private func detachDiskImage(at mountedPath: String?) async {
         guard let mountedPath else { return }
-        _ = try? await runner.run(executable: "/usr/bin/hdiutil", arguments: ["detach", mountedPath, "-quiet"])
+        if let result = try? await runner.run(executable: "/usr/bin/hdiutil", arguments: ["detach", mountedPath, "-quiet"]),
+           result.succeeded {
+            return
+        }
+        _ = try? await runner.run(executable: "/usr/bin/hdiutil", arguments: ["detach", mountedPath, "-force", "-quiet"])
     }
 }

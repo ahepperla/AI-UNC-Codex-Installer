@@ -10,10 +10,11 @@ struct ConnectionTestResult: Identifiable, Equatable, Sendable {
 }
 
 final class EndpointTester: @unchecked Sendable {
-    let endpointURL = URL(string: "https://azureaiapi.cloud.unc.edu/openai/v1/responses")!
+    let endpointURL = URL(string: "\(RecommendedConfig.uncCodex.endpoint)/\(RecommendedConfig.uncCodex.wireAPI)")!
 
     func test(apiKey: String?, model: String = RecommendedConfig.uncCodex.recommendedModel) async -> ConnectionTestResult {
-        guard let apiKey, !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        guard let trimmedKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmedKey.isEmpty else {
             return ConnectionTestResult(
                 success: false,
                 message: "No API key is available for the connection test.",
@@ -27,7 +28,7 @@ final class EndpointTester: @unchecked Sendable {
         request.httpMethod = "POST"
         request.timeoutInterval = 30
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        request.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
 
         let body: [String: Any] = [
             "model": model,

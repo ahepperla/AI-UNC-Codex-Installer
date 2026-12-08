@@ -26,6 +26,7 @@ final class DiagnosticsManager: @unchecked Sendable {
 
     func runDiagnostics() async -> [DiagnosticResult] {
         var results: [DiagnosticResult] = []
+        let recommended = recommendedConfigManager.recommended
 
         let installation = await codexLocator.detectInstallation()
         results.append(result(
@@ -60,9 +61,9 @@ final class DiagnosticsManager: @unchecked Sendable {
         ))
         results.append(result(
             name: "Config contains expected provider",
-            passed: summary.provider == recommendedConfigManager.recommended.recommendedProvider,
+            passed: summary.provider == recommended.recommendedProvider,
             passDetail: "Provider is \(summary.provider ?? "missing").",
-            failDetail: "Provider is \(summary.provider ?? "missing"); expected \(recommendedConfigManager.recommended.recommendedProvider)."
+            failDetail: "Provider is \(summary.provider ?? "missing"); expected \(recommended.recommendedProvider)."
         ))
         results.append(result(
             name: "Config contains approved model",
@@ -70,22 +71,9 @@ final class DiagnosticsManager: @unchecked Sendable {
             passDetail: "Model is \(summary.model ?? "missing").",
             failDetail: "Model is \(summary.model ?? "missing"); expected an approved UNC Codex model."
         ))
-        let validReasoningEfforts = CodexReasoningEffort.allCases.map(\.rawValue)
-        let approvedModel = CodexModel.approvedModel(id: summary.model)
-        let reasoningPassed: Bool = {
-            if let reasoningEffort = summary.reasoningEffort {
-                guard validReasoningEfforts.contains(reasoningEffort),
-                      let parsedEffort = CodexReasoningEffort(rawValue: reasoningEffort),
-                      let approvedModel else {
-                    return false
-                }
-                return approvedModel.supportedReasoningEfforts.contains(parsedEffort)
-            }
-            return approvedModel?.supportsReasoningSelection == false
-        }()
         results.append(result(
             name: "Config contains valid reasoning setting",
-            passed: reasoningPassed,
+            passed: summary.hasValidReasoningEffort,
             passDetail: "Reasoning effort is \(summary.reasoningEffort ?? "model default").",
             failDetail: "Reasoning effort is \(summary.reasoningEffort ?? "missing"); expected a supported value or model default."
         ))
@@ -97,17 +85,18 @@ final class DiagnosticsManager: @unchecked Sendable {
         ))
         results.append(result(
             name: "Config contains expected endpoint",
-            passed: summary.endpoint == recommendedConfigManager.recommended.endpoint,
+            passed: summary.endpoint == recommended.endpoint,
             passDetail: "Endpoint is \(summary.endpoint ?? "missing").",
-            failDetail: "Endpoint is \(summary.endpoint ?? "missing"); expected \(recommendedConfigManager.recommended.endpoint)."
+            failDetail: "Endpoint is \(summary.endpoint ?? "missing"); expected \(recommended.endpoint)."
         ))
         results.append(result(
             name: "Config contains expected wire API",
-            passed: summary.wireAPI == recommendedConfigManager.recommended.wireAPI,
+            passed: summary.wireAPI == recommended.wireAPI,
             passDetail: "Wire API is \(summary.wireAPI ?? "missing").",
-            failDetail: "Wire API is \(summary.wireAPI ?? "missing"); expected \(recommendedConfigManager.recommended.wireAPI)."
+            failDetail: "Wire API is \(summary.wireAPI ?? "missing"); expected \(recommended.wireAPI)."
         ))
 
+        let apiKey: String?
         switch (summary.usesEnvironmentKey, summary.usesPlaintextBearerToken) {
         case (true, false):
             results.append(DiagnosticResult(
@@ -117,6 +106,9 @@ final class DiagnosticsManager: @unchecked Sendable {
             ))
 
             let keyExists = keychainManager.apiKeyExists()
+            let keychainKey = keyExists ? (try? keychainManager.readAPIKey()) : nil
+            apiKey = keychainKey
+
             results.append(result(
                 name: "Keychain key exists",
                 passed: keyExists,
@@ -125,6 +117,7 @@ final class DiagnosticsManager: @unchecked Sendable {
             ))
 
             let launchStatus = await launchAgentManager.status()
+            let liveEnvironmentValue = await launchAgentManager.currentEnvironmentValue()
             results.append(result(
                 name: "LaunchAgent plist exists",
                 passed: launchStatus.plistExists,
@@ -137,25 +130,43 @@ final class DiagnosticsManager: @unchecked Sendable {
                 passDetail: "launchctl reports \(launchAgentManager.label) as loaded.",
                 failDetail: "launchctl does not report \(launchAgentManager.label) as loaded."
             ))
+
+            let environmentMatches: Bool
+            let environmentFailDetail: String
+            if let liveEnvironmentValue {
+                if let keychainKey, liveEnvironmentValue != keychainKey {
+                    environmentMatches = false
+                    environmentFailDetail = "\(KeychainManager.serviceName) in launchctl getenv does not match the Keychain key. Use Reload LaunchAgent or Reconfigure API Key."
+                } else {
+                    environmentMatches = true
+                    environmentFailDetail = ""
+                }
+            } else {
+                environmentMatches = false
+                environmentFailDetail = "\(KeychainManager.serviceName) is not visible through launchctl getenv."
+            }
             results.append(result(
                 name: "GUI environment variable is set",
-                passed: launchStatus.environmentVariableSet,
+                passed: environmentMatches,
                 passDetail: "\(KeychainManager.serviceName) is visible through launchctl getenv.",
-                failDetail: "\(KeychainManager.serviceName) is not visible through launchctl getenv."
+                failDetail: environmentFailDetail
             ))
         case (false, true):
+            apiKey = configManager.readPlaintextBearerToken()
             results.append(DiagnosticResult(
                 name: "Authentication mode",
                 severity: .warning,
                 detail: "Config uses the plaintext bearer-token fallback. Keychain and LaunchAgent checks do not apply."
             ))
         case (false, false):
+            apiKey = nil
             results.append(DiagnosticResult(
                 name: "Authentication mode",
                 severity: .fail,
                 detail: "Config does not contain environment-key or plaintext bearer-token authentication."
             ))
         case (true, true):
+            apiKey = nil
             results.append(DiagnosticResult(
                 name: "Authentication mode",
                 severity: .fail,
@@ -163,16 +174,7 @@ final class DiagnosticsManager: @unchecked Sendable {
             ))
         }
 
-        let apiKey: String?
-        switch (summary.usesEnvironmentKey, summary.usesPlaintextBearerToken) {
-        case (true, false):
-            apiKey = try? keychainManager.readAPIKey()
-        case (false, true):
-            apiKey = configManager.readPlaintextBearerToken()
-        case (false, false), (true, true):
-            apiKey = nil
-        }
-        let endpointResult = await endpointTester.test(apiKey: apiKey, model: summary.model ?? recommendedConfigManager.recommended.recommendedModel)
+        let endpointResult = await endpointTester.test(apiKey: apiKey, model: summary.model ?? recommended.recommendedModel)
         results.append(DiagnosticResult(
             name: "Endpoint reachable",
             severity: endpointResult.httpStatus == nil ? .fail : .pass,

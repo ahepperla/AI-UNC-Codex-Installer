@@ -367,32 +367,44 @@ struct ConfigSummary: Equatable, Sendable {
         )
     }
 
+    var hasValidReasoningEffort: Bool {
+        guard let approvedModel = CodexModel.approvedModel(id: model) else {
+            return false
+        }
+        guard let reasoningEffort else {
+            return !approvedModel.supportsReasoningSelection
+        }
+        guard let parsedEffort = CodexReasoningEffort(rawValue: reasoningEffort) else {
+            return false
+        }
+        return approvedModel.supportedReasoningEfforts.contains(parsedEffort)
+    }
+
     func mismatches(from recommended: RecommendedConfig) -> [String] {
         var mismatches: [String] = []
-        guard let approvedModel = CodexModel.approvedModel(id: model) else {
+        let approvedModel = CodexModel.approvedModel(id: model)
+        if approvedModel == nil {
             mismatches.append("Model is \(model ?? "missing"), expected an approved UNC Codex model.")
-            return mismatches
-        }
-        if !approvedModel.isRecommended {
-            // Approved alternatives are valid; keep the dashboard quiet for intentional choices.
         }
         if provider != recommended.recommendedProvider {
             mismatches.append("Provider is \(provider ?? "missing"), expected \(recommended.recommendedProvider).")
         }
-        if let reasoningEffort {
-            if CodexReasoningEffort(rawValue: reasoningEffort) == nil {
-                let validValues = CodexReasoningEffort.allCases.map(\.rawValue).joined(separator: ", ")
-                mismatches.append("Reasoning effort is \(reasoningEffort), expected one of \(validValues).")
-            } else if !approvedModel.supportedReasoningEfforts.isEmpty,
-                      let parsedEffort = CodexReasoningEffort(rawValue: reasoningEffort),
-                      !approvedModel.supportedReasoningEfforts.contains(parsedEffort) {
-                let validValues = approvedModel.supportedReasoningEfforts.map(\.rawValue).joined(separator: ", ")
-                mismatches.append("Reasoning effort is \(reasoningEffort), expected one of \(validValues) for \(approvedModel.id).")
-            } else if approvedModel.supportedReasoningEfforts.isEmpty {
-                mismatches.append("Reasoning effort is set for \(approvedModel.id), which should use the model default.")
+        if let approvedModel {
+            if let reasoningEffort {
+                if let parsedEffort = CodexReasoningEffort(rawValue: reasoningEffort) {
+                    if approvedModel.supportedReasoningEfforts.isEmpty {
+                        mismatches.append("Reasoning effort is set for \(approvedModel.id), which should use the model default.")
+                    } else if !approvedModel.supportedReasoningEfforts.contains(parsedEffort) {
+                        let validValues = approvedModel.supportedReasoningEfforts.map(\.rawValue).joined(separator: ", ")
+                        mismatches.append("Reasoning effort is \(reasoningEffort), expected one of \(validValues) for \(approvedModel.id).")
+                    }
+                } else {
+                    let validValues = CodexReasoningEffort.allCases.map(\.rawValue).joined(separator: ", ")
+                    mismatches.append("Reasoning effort is \(reasoningEffort), expected one of \(validValues).")
+                }
+            } else if approvedModel.supportsReasoningSelection {
+                mismatches.append("Reasoning effort is missing for \(approvedModel.id).")
             }
-        } else if approvedModel.supportsReasoningSelection {
-            mismatches.append("Reasoning effort is missing for \(approvedModel.id).")
         }
         if modelCatalogPath == nil {
             mismatches.append("UNC model catalog is missing; Codex may show unapproved OpenAI models.")

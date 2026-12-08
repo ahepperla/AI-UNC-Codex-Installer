@@ -6,9 +6,7 @@ struct CodexHomeLocation: Equatable, Sendable {
     var directoryURL: URL
     var source: String
 
-    var usesEnvironmentVariable: Bool {
-        source == Self.environmentVariableName
-    }
+    var usesEnvironmentVariable: Bool { source == Self.environmentVariableName }
 
     var description: String {
         usesEnvironmentVariable ? "\(Self.environmentVariableName): \(directoryURL.path)" : "Default: \(directoryURL.path)"
@@ -20,27 +18,17 @@ struct CodexHomeLocation: Equatable, Sendable {
     ) -> CodexHomeLocation {
         if let rawPath = environment[environmentVariableName]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawPath.isEmpty {
-            return CodexHomeLocation(
-                directoryURL: normalizedURL(for: rawPath, fileManager: fileManager),
-                source: environmentVariableName
-            )
+            let expanded = NSString(string: rawPath).expandingTildeInPath
+            let url = expanded.hasPrefix("/")
+                ? URL(fileURLWithPath: expanded, isDirectory: true)
+                : fileManager.homeDirectoryForCurrentUser.appendingPathComponent(expanded, isDirectory: true)
+            return CodexHomeLocation(directoryURL: url.standardizedFileURL, source: environmentVariableName)
         }
 
         return CodexHomeLocation(
             directoryURL: fileManager.homeDirectoryForCurrentUser.appendingPathComponent(".codex", isDirectory: true),
             source: "default"
         )
-    }
-
-    private static func normalizedURL(for path: String, fileManager: FileManager) -> URL {
-        let expandedPath = NSString(string: path).expandingTildeInPath
-        let url: URL
-        if expandedPath.hasPrefix("/") {
-            url = URL(fileURLWithPath: expandedPath, isDirectory: true)
-        } else {
-            url = fileManager.homeDirectoryForCurrentUser.appendingPathComponent(expandedPath, isDirectory: true)
-        }
-        return url.standardizedFileURL
     }
 }
 
@@ -57,12 +45,18 @@ final class ConfigManager: @unchecked Sendable {
     let modelCatalogURL: URL
 
     private let fileManager: FileManager
+    private let runner: ProcessRunner
 
-    init(fileManager: FileManager = .default, codexHome: CodexHomeLocation? = nil) {
+    init(
+        fileManager: FileManager = .default,
+        runner: ProcessRunner = ProcessRunner(),
+        codexHome: CodexHomeLocation? = nil
+    ) {
         self.fileManager = fileManager
-        let resolvedCodexHome = codexHome ?? CodexHomeLocation.resolve(fileManager: fileManager)
-        self.codexHome = resolvedCodexHome
-        self.configDirectory = resolvedCodexHome.directoryURL
+        self.runner = runner
+        let resolved = codexHome ?? CodexHomeLocation.resolve(fileManager: fileManager)
+        self.codexHome = resolved
+        self.configDirectory = resolved.directoryURL
         self.configURL = configDirectory.appendingPathComponent("config.toml")
         self.supportDirectory = configDirectory.appendingPathComponent("unc", isDirectory: true)
         self.modelCatalogURL = supportDirectory.appendingPathComponent("model-catalog.json")
@@ -92,7 +86,7 @@ final class ConfigManager: @unchecked Sendable {
 
     func backupExistingConfigIfNeeded() throws -> ConfigBackupResult {
         guard configExists else {
-            try ensureConfigDirectoryExists()
+            try fileManager.createDirectory(at: configDirectory, withIntermediateDirectories: true)
             return ConfigBackupResult(backupURL: nil, message: "No existing Codex config was found.")
         }
 
@@ -105,60 +99,77 @@ final class ConfigManager: @unchecked Sendable {
         storageMode: APIKeyStorageMode,
         plaintextAPIKey: String? = nil,
         model: String = RecommendedConfig.uncCodex.recommendedModel,
-        reasoningEffort: CodexReasoningEffort? = RecommendedConfig.uncCodex.reasoningEffort
-    ) throws {
-        try ensureConfigDirectoryExists()
-        let modelCatalogPath = try writeModelCatalog() ? modelCatalogURL.path : nil
+        reasoningEffort: CodexReasoningEffort? = RecommendedConfig.uncCodex.reasoningEffort,
+        extraCodexPaths: [String] = []
+    ) async throws {
+        try fileManager.createDirectory(at: configDirectory, withIntermediateDirectories: true)
+        let modelCatalogPath = try await writeModelCatalog(extraCodexPaths: extraCodexPaths) ? modelCatalogURL.path : nil
+        try renderAndWriteConfig(
+            storageMode: storageMode,
+            plaintextAPIKey: plaintextAPIKey,
+            model: model,
+            reasoningEffort: reasoningEffort,
+            modelCatalogPath: modelCatalogPath
+        )
+    }
 
-        let contents: String
-        switch storageMode {
-        case .keychain:
-            contents = Self.keychainConfig(
-                model: model,
-                reasoningEffort: reasoningEffort,
-                modelCatalogPath: modelCatalogPath
-            )
-        case .plaintextConfig:
-            guard let plaintextAPIKey, !plaintextAPIKey.isEmpty else {
-                throw ConfigManagerError.missingPlaintextAPIKey
-            }
-            contents = Self.plaintextConfig(
-                apiKey: plaintextAPIKey,
-                model: model,
-                reasoningEffort: reasoningEffort,
-                modelCatalogPath: modelCatalogPath
-            )
+    @discardableResult
+    func refreshModelCatalogIfNeeded(extraCodexPaths: [String] = []) async -> Bool {
+        let summary = readSummary()
+        guard summary.exists,
+              summary.provider == RecommendedConfig.uncCodex.recommendedProvider,
+              summary.endpoint == RecommendedConfig.uncCodex.endpoint,
+              summary.modelCatalogPath == nil || !summary.modelCatalogExists,
+              let activeModel = summary.model else {
+            return false
         }
 
-        try contents.write(to: configURL, atomically: true, encoding: .utf8)
-        if storageMode == .plaintextConfig {
-            try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: configURL.path)
+        let mode: APIKeyStorageMode
+        let token: String?
+        if summary.usesPlaintextBearerToken, let plaintext = readPlaintextBearerToken(), !plaintext.isEmpty {
+            mode = .plaintextConfig
+            token = plaintext
+        } else if summary.usesEnvironmentKey {
+            mode = .keychain
+            token = nil
+        } else {
+            return false
+        }
+
+        do {
+            guard try await writeModelCatalog(extraCodexPaths: extraCodexPaths) else { return false }
+            try renderAndWriteConfig(
+                storageMode: mode,
+                plaintextAPIKey: token,
+                model: activeModel,
+                reasoningEffort: summary.reasoningEffort.flatMap(CodexReasoningEffort.init(rawValue:)),
+                modelCatalogPath: modelCatalogURL.path
+            )
+            return true
+        } catch {
+            return false
         }
     }
 
     func restoreBackup(from backupURL: URL) throws -> ConfigBackupResult {
-        try ensureConfigDirectoryExists()
-
+        try fileManager.createDirectory(at: configDirectory, withIntermediateDirectories: true)
         guard fileManager.fileExists(atPath: backupURL.path) else {
             throw ConfigManagerError.backupMissing(backupURL.path)
         }
 
         let currentBackup = try backupExistingConfigIfNeeded()
-        try replaceConfigAtomically(with: backupURL)
+        let data = try Data(contentsOf: backupURL)
+        try writeConfigAtomically(data, permissions: nil)
         return currentBackup
     }
 
     func uninstallUNCConfig() throws -> ConfigBackupResult {
-        try ensureConfigDirectoryExists()
+        try fileManager.createDirectory(at: configDirectory, withIntermediateDirectories: true)
 
-        let originalBackup = availableBackups().last
-        if let originalBackup {
+        if let originalBackup = availableBackups().last {
             let currentBackup = try backupExistingConfigIfNeeded()
-            try replaceConfigAtomically(with: originalBackup)
-            return ConfigBackupResult(
-                backupURL: currentBackup.backupURL,
-                message: "Restored \(originalBackup.lastPathComponent)."
-            )
+            try writeConfigAtomically(Data(contentsOf: originalBackup), permissions: nil)
+            return ConfigBackupResult(backupURL: currentBackup.backupURL, message: "Restored \(originalBackup.lastPathComponent).")
         }
 
         guard configExists else {
@@ -184,18 +195,23 @@ final class ConfigManager: @unchecked Sendable {
             return .missing(path: configURL.path)
         }
 
+        let parsed = Self.parseTOML(contents)
+        let provider = parsed.topLevel["model_provider"]
+        let providerTable = parsed.providerTable(for: provider)
+        let catalogPath = parsed.topLevel["model_catalog_json"]
+
         return ConfigSummary(
             exists: true,
             path: configURL.path,
-            model: value(for: "model", in: contents),
-            provider: value(for: "model_provider", in: contents),
-            reasoningEffort: value(for: "model_reasoning_effort", in: contents),
-            modelCatalogPath: value(for: "model_catalog_json", in: contents),
-            modelCatalogExists: modelCatalogExists(in: contents),
-            endpoint: value(for: "base_url", in: contents),
-            wireAPI: value(for: "wire_api", in: contents),
-            usesEnvironmentKey: value(for: "env_key", in: contents) == KeychainManager.serviceName,
-            usesPlaintextBearerToken: value(for: "experimental_bearer_token", in: contents) != nil
+            model: parsed.topLevel["model"],
+            provider: provider,
+            reasoningEffort: parsed.topLevel["model_reasoning_effort"],
+            modelCatalogPath: catalogPath,
+            modelCatalogExists: catalogPath.map { fileManager.fileExists(atPath: NSString(string: $0).expandingTildeInPath) } ?? false,
+            endpoint: providerTable["base_url"],
+            wireAPI: providerTable["wire_api"],
+            usesEnvironmentKey: providerTable["env_key"] == KeychainManager.serviceName,
+            usesPlaintextBearerToken: providerTable["experimental_bearer_token"]?.isEmpty == false
         )
     }
 
@@ -203,73 +219,80 @@ final class ConfigManager: @unchecked Sendable {
         guard configExists, let contents = try? String(contentsOf: configURL, encoding: .utf8) else {
             return nil
         }
-        return value(for: "experimental_bearer_token", in: contents)
+        let parsed = Self.parseTOML(contents)
+        return parsed.providerTable(for: parsed.topLevel["model_provider"])["experimental_bearer_token"]
     }
 
-    private func ensureConfigDirectoryExists() throws {
-        try fileManager.createDirectory(at: configDirectory, withIntermediateDirectories: true)
+    private func renderAndWriteConfig(
+        storageMode: APIKeyStorageMode,
+        plaintextAPIKey: String?,
+        model: String,
+        reasoningEffort: CodexReasoningEffort?,
+        modelCatalogPath: String?
+    ) throws {
+        let contents: String
+        switch storageMode {
+        case .keychain:
+            contents = Self.keychainConfig(model: model, reasoningEffort: reasoningEffort, modelCatalogPath: modelCatalogPath)
+        case .plaintextConfig:
+            guard let plaintextAPIKey, !plaintextAPIKey.isEmpty else {
+                throw ConfigManagerError.missingPlaintextAPIKey
+            }
+            contents = Self.plaintextConfig(apiKey: plaintextAPIKey, model: model, reasoningEffort: reasoningEffort, modelCatalogPath: modelCatalogPath)
+        }
+        try writeConfigAtomically(Data(contents.utf8), permissions: storageMode == .plaintextConfig ? 0o600 : nil)
     }
 
-    private func ensureSupportDirectoryExists() throws {
-        try fileManager.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
-    }
+    private func writeConfigAtomically(_ data: Data, permissions: Int?) throws {
+        let tempURL = configDirectory.appendingPathComponent(".config.toml.tmp.\(UUID().uuidString)")
+        defer { try? fileManager.removeItem(at: tempURL) }
 
-    private func writeModelCatalog() throws -> Bool {
-        try ensureSupportDirectoryExists()
-
-        let rawCatalogData: Data?
-        do {
-            rawCatalogData = try readCurrentCodexCatalog()
-        } catch {
-            return false
+        let attributes: [FileAttributeKey: Any]? = permissions.map { [.posixPermissions: $0] }
+        if !fileManager.createFile(atPath: tempURL.path, contents: data, attributes: attributes) {
+            try data.write(to: tempURL, options: .atomic)
         }
 
-        guard let rawCatalogData,
+        if fileManager.fileExists(atPath: configURL.path) {
+            _ = try fileManager.replaceItemAt(configURL, withItemAt: tempURL)
+        } else {
+            try fileManager.moveItem(at: tempURL, to: configURL)
+        }
+        if let permissions {
+            try fileManager.setAttributes([.posixPermissions: permissions], ofItemAtPath: configURL.path)
+        }
+    }
+
+    private func writeModelCatalog(extraCodexPaths: [String]) async throws -> Bool {
+        try fileManager.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
+        guard let rawCatalogData = try? await readCurrentCodexCatalog(extraCodexPaths: extraCodexPaths),
               let data = try? Self.filteredModelCatalog(from: rawCatalogData) else {
             return false
         }
-
         try data.write(to: modelCatalogURL, options: .atomic)
         return true
     }
 
-    private func readCurrentCodexCatalog() throws -> Data? {
-        guard let codexPath = codexExecutableCandidates().first(where: { fileManager.isExecutableFile(atPath: $0) }) else {
+    private func readCurrentCodexCatalog(extraCodexPaths: [String]) async throws -> Data? {
+        let home = fileManager.homeDirectoryForCurrentUser.path
+        let desktopCandidates = CodexLocator.desktopAppBundleNames.flatMap {
+            ["/Applications/\($0)/Contents/Resources/codex", "\(home)/Applications/\($0)/Contents/Resources/codex"]
+        }
+        let candidates = extraCodexPaths + CodexLocator.commonCLIPaths(home: home) + desktopCandidates
+        guard let codexPath = candidates.first(where: { fileManager.isExecutableFile(atPath: $0) }) else {
             return nil
         }
 
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: codexPath)
-        process.arguments = ["debug", "models"]
         let tempCodexHome = fileManager.temporaryDirectory
             .appendingPathComponent("ai-unc-chatgpt-installer-codex-home-\(UUID().uuidString)", isDirectory: true)
         try fileManager.createDirectory(at: tempCodexHome, withIntermediateDirectories: true)
         defer { try? fileManager.removeItem(at: tempCodexHome) }
-        process.environment = ProcessInfo.processInfo.environment.merging(["CODEX_HOME": tempCodexHome.path]) { _, new in new }
 
-        let output = Pipe()
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
-        try process.run()
-        let outputData = output.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
+        var environment = ProcessInfo.processInfo.environment
+        environment[CodexHomeLocation.environmentVariableName] = tempCodexHome.path
 
-        guard process.terminationStatus == 0, !outputData.isEmpty else {
-            return nil
-        }
-        return outputData
-    }
-
-    private func codexExecutableCandidates() -> [String] {
-        [
-            "/usr/local/bin/codex",
-            "/opt/homebrew/bin/codex",
-            "\(NSHomeDirectory())/.local/bin/codex",
-            "/Applications/ChatGPT.app/Contents/Resources/codex",
-            "\(NSHomeDirectory())/Applications/ChatGPT.app/Contents/Resources/codex",
-            "/Applications/Codex.app/Contents/Resources/codex",
-            "\(NSHomeDirectory())/Applications/Codex.app/Contents/Resources/codex"
-        ]
+        let result = try await runner.run(executable: codexPath, arguments: ["debug", "models"], environment: environment)
+        guard result.succeeded, !result.standardOutput.isEmpty else { return nil }
+        return Data(result.standardOutput.utf8)
     }
 
     private static func filteredModelCatalog(from data: Data) throws -> Data {
@@ -283,27 +306,18 @@ final class ConfigManager: @unchecked Sendable {
             guard let slug = model["slug"] as? String, currentModelsByID[slug] == nil else { continue }
             currentModelsByID[slug] = model
         }
-        var filteredModels: [[String: Any]] = []
 
+        var filteredModels: [[String: Any]] = []
         for approvedModel in CodexModel.approvedCodexModels {
-            let sourceModel: [String: Any]?
             let isSynthesized: Bool
+            var model: [String: Any]
             if let currentModel = currentModelsByID[approvedModel.id] {
-                sourceModel = currentModel
+                model = currentModel
                 isSynthesized = false
-            } else if let template = catalogTemplate(
-                for: approvedModel.id,
-                currentModelsByID: currentModelsByID,
-                fallback: models.first
-            ) {
-                sourceModel = template
+            } else if let template = catalogTemplate(for: approvedModel.id, currentModelsByID: currentModelsByID, fallback: models.first) {
+                model = template
                 isSynthesized = true
             } else {
-                sourceModel = nil
-                isSynthesized = false
-            }
-
-            guard var model = sourceModel else {
                 continue
             }
 
@@ -311,8 +325,8 @@ final class ConfigManager: @unchecked Sendable {
             model["display_name"] = approvedModel.label
             model["description"] = approvedModel.modelHelpText
             model["priority"] = filteredModels.count
-            if let defaultReasoningEffort = approvedModel.defaultReasoningEffort {
-                model["default_reasoning_level"] = defaultReasoningEffort.rawValue
+            if let defaultEffort = approvedModel.defaultReasoningEffort {
+                model["default_reasoning_level"] = defaultEffort.rawValue
                 if isSynthesized || !(model["supported_reasoning_levels"] is [[String: Any]]) {
                     model["supported_reasoning_levels"] = approvedModel.catalogReasoningLevels
                 }
@@ -324,13 +338,10 @@ final class ConfigManager: @unchecked Sendable {
             filteredModels.append(model)
         }
 
-        let hasRequiredReasoningFields = filteredModels.allSatisfy { model in
-            model["default_reasoning_level"] is String &&
-                model["supported_reasoning_levels"] is [[String: Any]]
+        let valid = !filteredModels.isEmpty && filteredModels.allSatisfy {
+            $0["default_reasoning_level"] is String && $0["supported_reasoning_levels"] is [[String: Any]]
         }
-        guard !filteredModels.isEmpty, hasRequiredReasoningFields else {
-            throw ConfigManagerError.invalidModelCatalog
-        }
+        guard valid else { throw ConfigManagerError.invalidModelCatalog }
 
         catalog["fetched_at"] = ISO8601DateFormatter().string(from: Date())
         catalog["models"] = filteredModels
@@ -345,66 +356,80 @@ final class ConfigManager: @unchecked Sendable {
     ) -> [String: Any]? {
         let candidateIDs: [String]
         switch modelID {
-        case "gpt-6.1-sol":
-            candidateIDs = ["gpt-6-astra", "gpt-5.6-sol", "gpt-5.5"]
-        case "gpt-6-luna":
-            candidateIDs = ["gpt-5.6-luna", "gpt-6-astra", "gpt-5.6-sol"]
+        case "gpt-6.1-sol": candidateIDs = ["gpt-6-astra", "gpt-5.6-sol", "gpt-5.5"]
+        case "gpt-6-luna": candidateIDs = ["gpt-5.6-luna", "gpt-6-astra", "gpt-5.6-sol"]
         default:
             guard modelID.hasPrefix("gpt-5.6-") else { return nil }
             candidateIDs = ["gpt-5.6-sol", "gpt-5.5"]
         }
-
         return candidateIDs.lazy.compactMap { currentModelsByID[$0] }.first ?? fallback
     }
 
-    private func modelCatalogExists(in contents: String) -> Bool {
-        guard let path = value(for: "model_catalog_json", in: contents) else {
-            return false
-        }
-        let expandedPath = NSString(string: path).expandingTildeInPath
-        return fileManager.fileExists(atPath: expandedPath)
-    }
-
-    private func replaceConfigAtomically(with sourceURL: URL) throws {
-        let tempURL = configDirectory.appendingPathComponent(".config.toml.restore.\(UUID().uuidString)")
-        if fileManager.fileExists(atPath: tempURL.path) {
-            try fileManager.removeItem(at: tempURL)
-        }
-        try fileManager.copyItem(at: sourceURL, to: tempURL)
-
-        if fileManager.fileExists(atPath: configURL.path) {
-            _ = try fileManager.replaceItemAt(configURL, withItemAt: tempURL)
-        } else {
-            try fileManager.moveItem(at: tempURL, to: configURL)
-        }
-    }
-
     private func uniqueArchiveURL(prefix: String) -> URL {
-        configDirectory.appendingPathComponent(
-            "\(prefix).\(Self.timestamp()).\(UUID().uuidString.lowercased())"
-        )
+        configDirectory.appendingPathComponent("\(prefix).\(Self.timestamp()).\(UUID().uuidString.lowercased())")
     }
 
-    private func value(for key: String, in contents: String) -> String? {
+    private struct ParsedTOML {
+        var topLevel: [String: String] = [:]
+        var sections: [String: [String: String]] = [:]
+
+        func providerTable(for provider: String?) -> [String: String] {
+            if let provider, let table = sections["model_providers.\(provider)"] { return table }
+            return sections["model_providers.\(RecommendedConfig.uncCodex.recommendedProvider)"] ?? [:]
+        }
+    }
+
+    private static func parseTOML(_ contents: String) -> ParsedTOML {
+        var parsed = ParsedTOML()
+        var currentSection: String?
+
         for rawLine in contents.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
-            guard line.hasPrefix("\(key) =") else { continue }
-            guard let equalsIndex = line.firstIndex(of: "=") else { continue }
-            let rawValue = line[line.index(after: equalsIndex)...].trimmingCharacters(in: .whitespaces)
-            return Self.unquote(rawValue)
+            guard !line.isEmpty, !line.hasPrefix("#") else { continue }
+
+            if line.hasPrefix("["), let end = line.firstIndex(of: "]") {
+                let section = line[line.index(after: line.startIndex)..<end].trimmingCharacters(in: .whitespaces)
+                if !section.isEmpty { currentSection = section }
+                continue
+            }
+
+            guard let eq = line.firstIndex(of: "=") else { continue }
+            let key = line[..<eq].trimmingCharacters(in: .whitespaces)
+            guard !key.isEmpty else { continue }
+            let value = parseTOMLValue(line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces))
+
+            if let currentSection {
+                parsed.sections[currentSection, default: [:]][key] = value
+            } else {
+                parsed.topLevel[key] = value
+            }
         }
-        return nil
+        return parsed
     }
 
-    private static func unquote(_ value: String) -> String {
-        var result = value
-        if result.hasPrefix("\""), result.hasSuffix("\""), result.count >= 2 {
-            result.removeFirst()
-            result.removeLast()
+    private static func parseTOMLValue(_ raw: String) -> String {
+        if raw.hasPrefix("\"") {
+            var out = ""
+            var escaped = false
+            for ch in raw.dropFirst() {
+                if escaped {
+                    out.append(ch == "n" ? "\n" : ch == "r" ? "\r" : ch == "t" ? "\t" : ch)
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    return out
+                } else {
+                    out.append(ch)
+                }
+            }
+            return out
         }
-        return result
-            .replacingOccurrences(of: "\\\"", with: "\"")
-            .replacingOccurrences(of: "\\\\", with: "\\")
+        if raw.hasPrefix("'") {
+            let rest = raw.dropFirst()
+            return String(rest.prefix(while: { $0 != "'" }))
+        }
+        return raw.split(separator: "#", maxSplits: 1).first.map { $0.trimmingCharacters(in: .whitespaces) } ?? raw
     }
 
     private static func quote(_ value: String) -> String {
@@ -416,18 +441,32 @@ final class ConfigManager: @unchecked Sendable {
 
     private static func timestamp() -> String {
         let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyyMMdd_HHmmss"
         return formatter.string(from: Date())
     }
 
-    private static func reasoningLine(for reasoningEffort: CodexReasoningEffort?) -> String {
-        guard let reasoningEffort else { return "" }
-        return "model_reasoning_effort = \"\(reasoningEffort.rawValue)\"\n"
-    }
-
-    private static func modelCatalogLine(for path: String?) -> String {
-        guard let path else { return "" }
-        return "model_catalog_json = \"\(quote(path))\"\n"
+    private static func renderConfig(
+        model: String,
+        reasoningEffort: CodexReasoningEffort?,
+        modelCatalogPath: String?,
+        authLine: String
+    ) -> String {
+        var lines = [
+            "model = \"\(quote(model))\"",
+            "model_provider = \"\(RecommendedConfig.uncCodex.recommendedProvider)\""
+        ]
+        if let reasoningEffort { lines.append("model_reasoning_effort = \"\(reasoningEffort.rawValue)\"") }
+        if let modelCatalogPath { lines.append("model_catalog_json = \"\(quote(modelCatalogPath))\"") }
+        lines += [
+            "",
+            "[model_providers.\(RecommendedConfig.uncCodex.recommendedProvider)]",
+            "name = \"Azure OpenAI\"",
+            "base_url = \"\(RecommendedConfig.uncCodex.endpoint)\"",
+            authLine,
+            "wire_api = \"\(RecommendedConfig.uncCodex.wireAPI)\""
+        ]
+        return lines.joined(separator: "\n") + "\n"
     }
 
     static func keychainConfig(
@@ -435,18 +474,7 @@ final class ConfigManager: @unchecked Sendable {
         reasoningEffort: CodexReasoningEffort? = RecommendedConfig.uncCodex.reasoningEffort,
         modelCatalogPath: String?
     ) -> String {
-        """
-        model = "\(quote(model))"
-        model_provider = "azure"
-        \(reasoningLine(for: reasoningEffort))
-        \(modelCatalogLine(for: modelCatalogPath))
-
-        [model_providers.azure]
-        name = "Azure OpenAI"
-        base_url = "https://azureaiapi.cloud.unc.edu/openai/v1"
-        env_key = "UNC_AZURE_API_KEY"
-        wire_api = "responses"
-        """
+        renderConfig(model: model, reasoningEffort: reasoningEffort, modelCatalogPath: modelCatalogPath, authLine: "env_key = \"\(KeychainManager.serviceName)\"")
     }
 
     static func plaintextConfig(
@@ -455,18 +483,7 @@ final class ConfigManager: @unchecked Sendable {
         reasoningEffort: CodexReasoningEffort? = RecommendedConfig.uncCodex.reasoningEffort,
         modelCatalogPath: String?
     ) -> String {
-        """
-        model = "\(quote(model))"
-        model_provider = "azure"
-        \(reasoningLine(for: reasoningEffort))
-        \(modelCatalogLine(for: modelCatalogPath))
-
-        [model_providers.azure]
-        name = "Azure OpenAI"
-        base_url = "https://azureaiapi.cloud.unc.edu/openai/v1"
-        experimental_bearer_token = "\(quote(apiKey))"
-        wire_api = "responses"
-        """
+        renderConfig(model: model, reasoningEffort: reasoningEffort, modelCatalogPath: modelCatalogPath, authLine: "experimental_bearer_token = \"\(quote(apiKey))\"")
     }
 }
 
@@ -477,12 +494,9 @@ enum ConfigManagerError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .missingPlaintextAPIKey:
-            return "A plaintext API key is required when writing experimental_bearer_token."
-        case .backupMissing(let path):
-            return "The selected backup was not found: \(path)"
-        case .invalidModelCatalog:
-            return "Codex did not return a usable model catalog."
+        case .missingPlaintextAPIKey: return "A plaintext API key is required when writing experimental_bearer_token."
+        case .backupMissing(let path): return "The selected backup was not found: \(path)"
+        case .invalidModelCatalog: return "Codex did not return a usable model catalog."
         }
     }
 }

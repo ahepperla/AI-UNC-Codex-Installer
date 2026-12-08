@@ -3,66 +3,27 @@ import Combine
 import Foundation
 
 enum WizardStep: Int, CaseIterable, Identifiable, Sendable {
-    case welcome
-    case detectCodex
-    case installCodex
-    case apiKey
-    case backupConfig
-    case writeConfig
-    case testConnection
-    case installDesktopApp
-    case finish
+    case welcome, detectCodex, installCodex, apiKey, backupConfig, writeConfig, testConnection, installDesktopApp, finish
 
     var id: Int { rawValue }
 
-    static let primarySetupSteps: [WizardStep] = [
-        .welcome,
-        .apiKey,
-        .backupConfig,
-        .writeConfig,
-        .testConnection,
-        .finish
-    ]
+    static let primarySetupSteps: [WizardStep] = [.welcome, .apiKey, .backupConfig, .writeConfig, .testConnection, .finish]
+    static let codexInstallSteps: [WizardStep] = [.welcome, .detectCodex, .installCodex, .apiKey, .backupConfig, .writeConfig, .testConnection, .finish]
 
-    static let codexInstallSteps: [WizardStep] = [
-        .welcome,
-        .detectCodex,
-        .installCodex,
-        .apiKey,
-        .backupConfig,
-        .writeConfig,
-        .testConnection,
-        .finish
-    ]
-
-    var usesCodexInstallSidebar: Bool {
-        self == .detectCodex || self == .installCodex || self == .installDesktopApp
-    }
-
-    var showsInstallStatusPanel: Bool {
-        self == .installCodex || self == .installDesktopApp || self == .finish
-    }
+    var usesCodexInstallSidebar: Bool { self == .detectCodex || self == .installCodex || self == .installDesktopApp }
+    var showsInstallStatusPanel: Bool { self == .installCodex || self == .installDesktopApp || self == .finish }
 
     var title: String {
         switch self {
-        case .welcome:
-            return "Welcome"
-        case .detectCodex:
-            return "Detect Codex"
-        case .installCodex:
-            return "Install Options"
-        case .apiKey:
-            return "API Key"
-        case .backupConfig:
-            return "Backup Config"
-        case .writeConfig:
-            return "Write Config"
-        case .testConnection:
-            return "Test Connection"
-        case .installDesktopApp:
-            return "Desktop App"
-        case .finish:
-            return "Finish"
+        case .welcome: return "Welcome"
+        case .detectCodex: return "Detect Codex"
+        case .installCodex: return "Install Options"
+        case .apiKey: return "API Key"
+        case .backupConfig: return "Backup Config"
+        case .writeConfig: return "Write Config"
+        case .testConnection: return "Test Connection"
+        case .installDesktopApp: return "Desktop App"
+        case .finish: return "Finish"
         }
     }
 }
@@ -80,12 +41,7 @@ struct DashboardSnapshot: Sendable {
             installation: nil,
             configSummary: .missing(path: configPath),
             keychainKeyExists: false,
-            launchAgentStatus: LaunchAgentStatus(
-                plistExists: false,
-                helperScriptExists: false,
-                loaded: false,
-                environmentVariableSet: false
-            ),
+            launchAgentStatus: LaunchAgentStatus(plistExists: false, helperScriptExists: false, loaded: false, environmentVariableSet: false),
             recommendedStatus: .missingConfig,
             lastConnectionTest: nil
         )
@@ -100,7 +56,6 @@ final class SetupState: ObservableObject {
     @Published var statusMessage = ""
     @Published var errorMessage: String?
     @Published var detection: CodexInstallation?
-    @Published var codexInstallSucceeded = false
     @Published var installLog: [String] = []
     @Published var apiKey = ""
     @Published var usePlaintextFallback = false
@@ -141,108 +96,63 @@ final class SetupState: ObservableObject {
     private var sessionAPIKeyForTesting: String?
 
     init(
-        codexLocator: CodexLocator = CodexLocator(),
-        codexInstaller: CodexInstaller = CodexInstaller(),
-        configManager: ConfigManager = ConfigManager(),
+        runner: ProcessRunner = ProcessRunner(),
+        codexLocator: CodexLocator? = nil,
+        codexInstaller: CodexInstaller? = nil,
+        configManager: ConfigManager? = nil,
         keychainManager: KeychainManager = KeychainManager(),
-        launchAgentManager: LaunchAgentManager = LaunchAgentManager(),
+        launchAgentManager: LaunchAgentManager? = nil,
         endpointTester: EndpointTester = EndpointTester(),
-        diagnosticsManager: DiagnosticsManager = DiagnosticsManager(),
+        diagnosticsManager: DiagnosticsManager? = nil,
         recommendedConfigManager: RecommendedConfigManager = RecommendedConfigManager(),
         appCleanupManager: AppCleanupManager = AppCleanupManager(),
         supportReportManager: SupportReportManager = SupportReportManager(),
-        workspaceManager: WorkspaceManager = WorkspaceManager(),
-        runner: ProcessRunner = ProcessRunner()
+        workspaceManager: WorkspaceManager = WorkspaceManager()
     ) {
-        self.codexLocator = codexLocator
-        self.codexInstaller = codexInstaller
-        self.configManager = configManager
+        let codexHome = CodexHomeLocation.resolve()
+        let locator = codexLocator ?? CodexLocator(runner: runner)
+        let installer = codexInstaller ?? CodexInstaller(runner: runner)
+        let config = configManager ?? ConfigManager(runner: runner, codexHome: codexHome)
+        let launchAgent = launchAgentManager ?? LaunchAgentManager(runner: runner, codexHome: codexHome)
+
+        self.runner = runner
+        self.codexLocator = locator
+        self.codexInstaller = installer
+        self.configManager = config
         self.keychainManager = keychainManager
-        self.launchAgentManager = launchAgentManager
+        self.launchAgentManager = launchAgent
         self.endpointTester = endpointTester
-        self.diagnosticsManager = diagnosticsManager
         self.recommendedConfigManager = recommendedConfigManager
+        self.diagnosticsManager = diagnosticsManager ?? DiagnosticsManager(
+            codexLocator: locator,
+            configManager: config,
+            keychainManager: keychainManager,
+            launchAgentManager: launchAgent,
+            endpointTester: endpointTester,
+            recommendedConfigManager: recommendedConfigManager
+        )
         self.appCleanupManager = appCleanupManager
         self.supportReportManager = supportReportManager
         self.workspaceManager = workspaceManager
-        self.runner = runner
-        self.dashboardSnapshot = .empty(configPath: configManager.configURL.path)
+        self.dashboardSnapshot = .empty(configPath: config.configURL.path)
         self.workspaceDirectoryPath = workspaceManager.workspaceURL.path
     }
 
-    var selectedStorageMode: APIKeyStorageMode {
-        usePlaintextFallback ? .plaintextConfig : .keychain
-    }
-
-    var canContinueWithAPIKey: Bool {
-        let hasTypedKey = !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        guard !hasTypedKey else { return true }
-
-        switch selectedStorageMode {
-        case .keychain:
-            return dashboardSnapshot.keychainKeyExists
-        case .plaintextConfig:
-            return configManager.readPlaintextBearerToken()?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .isEmpty == false
-        }
-    }
-
-    var apiKeyFieldHelpText: String {
-        if selectedStorageMode == .keychain && dashboardSnapshot.keychainKeyExists {
-            return "Existing Keychain key detected. Leave this blank to reuse it, or paste a new key to replace it."
-        }
-        if selectedStorageMode == .plaintextConfig,
-           configManager.readPlaintextBearerToken()?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .isEmpty == false {
-            return "Existing plaintext key detected. Leave this blank to reuse it, or paste a new key to replace it."
-        }
-        return "Paste the UNC Azure OpenAI API key."
-    }
-
-    var selectedReasoningEffortDescription: String {
-        guard let selectedReasoningEffort else {
-            return "Model default: \(selectedModel.reasoningHelpText)"
-        }
-        return "\(selectedReasoningEffort.label): \(selectedReasoningEffort.helpText)"
-    }
-
-    var codexHomeDescription: String {
-        configManager.codexHome.description
-    }
-
-    var codexConfigDirectoryPath: String {
-        configManager.configDirectory.path
-    }
-
-    var codexConfigPath: String {
-        configManager.configURL.path
-    }
-
-    var modelCatalogPath: String {
-        configManager.modelCatalogURL.path
-    }
+    var selectedStorageMode: APIKeyStorageMode { usePlaintextFallback ? .plaintextConfig : .keychain }
+    var codexHomeDescription: String { configManager.codexHome.description }
+    var codexConfigDirectoryPath: String { configManager.configDirectory.path }
+    var codexConfigPath: String { configManager.configURL.path }
+    var modelCatalogPath: String { configManager.modelCatalogURL.path }
+    var currentInstallation: CodexInstallation? { detection ?? dashboardSnapshot.installation }
+    var codexDesktopAppPath: String? { currentInstallation?.desktopAppPath }
+    var codexCLIPath: String? { currentInstallation?.cliPath }
+    var codexDesktopAppAvailable: Bool { currentInstallation?.isDesktopInstalled == true }
+    var codexCLIAvailable: Bool { currentInstallation?.isCLIInstalled == true }
+    var codexCLIInstallButtonTitle: String { codexCLIAvailable ? "Reinstall CLI" : "Install CLI" }
+    var codexDesktopInstallButtonTitle: String { codexDesktopAppAvailable ? "Reinstall ChatGPT Desktop" : "Install ChatGPT Desktop" }
 
     var setupReceiptText: String {
-        let receipt = setupReceipt ?? makeSetupReceipt(installation: detection ?? dashboardSnapshot.installation)
-        return receipt.plainText
-    }
-
-    var currentInstallation: CodexInstallation? {
-        detection ?? dashboardSnapshot.installation
-    }
-
-    var codexDesktopAppPath: String? {
-        currentInstallation?.desktopAppPath
-    }
-
-    var codexCLIPath: String? {
-        currentInstallation?.cliPath
-    }
-
-    var codexInstallationAvailable: Bool {
-        codexInstallSucceeded || currentInstallation?.isInstalled == true
+        (setupReceipt ?? makeSetupReceipt(installation: currentInstallation)).plainText
     }
 
     var workspaceUsesLegacyCodexDirectory: Bool {
@@ -250,21 +160,24 @@ final class SetupState: ObservableObject {
         return workspaceManager.isLegacyCodexWorkspace(URL(fileURLWithPath: path, isDirectory: true))
     }
 
-    var codexDesktopAppAvailable: Bool {
-        currentInstallation?.isDesktopInstalled == true
+    var canContinueWithAPIKey: Bool {
+        if !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        return selectedStorageMode == .keychain
+            ? dashboardSnapshot.keychainKeyExists
+            : dashboardSnapshot.configSummary.usesPlaintextBearerToken
     }
 
-    var codexCLIAvailable: Bool {
-        currentInstallation?.isCLIInstalled == true
+    var apiKeyFieldHelpText: String {
+        if selectedStorageMode == .keychain && dashboardSnapshot.keychainKeyExists {
+            return "Existing Keychain key detected. Leave this blank to reuse it, or paste a new key to replace it."
+        }
+        if selectedStorageMode == .plaintextConfig && dashboardSnapshot.configSummary.usesPlaintextBearerToken {
+            return "Existing plaintext key detected. Leave this blank to reuse it, or paste a new key to replace it."
+        }
+        return "Paste the UNC Azure OpenAI API key."
     }
 
-    var codexCLIInstallButtonTitle: String {
-        codexCLIAvailable ? "Reinstall CLI" : "Install CLI"
-    }
-
-    var codexDesktopInstallButtonTitle: String {
-        codexDesktopAppAvailable ? "Reinstall ChatGPT Desktop" : "Install ChatGPT Desktop"
-    }
+    // MARK: - Initial Load & Wizard Navigation
 
     func loadInitialState() async {
         workspaceDirectoryPath = workspaceManager.workspaceURL.path
@@ -272,9 +185,7 @@ final class SetupState: ObservableObject {
         let summary = dashboardSnapshot.configSummary
         syncSelections(from: summary)
         showDashboard = summary.exists && summary.mismatches(from: RecommendedConfig.uncCodex).isEmpty
-        if !showDashboard {
-            currentStep = .welcome
-        }
+        if !showDashboard { currentStep = .welcome }
     }
 
     func startWizard() {
@@ -282,81 +193,30 @@ final class SetupState: ObservableObject {
         currentStep = .welcome
         statusMessage = ""
         errorMessage = nil
-        codexInstallSucceeded = false
-        installLog = []
-        installStatusTitle = ""
-        installStatusDetail = ""
-        installStatusSeverity = nil
+        sessionAPIKeyForTesting = nil
+        clearInstallStatus()
     }
 
-    func goToDetection() {
-        currentStep = .detectCodex
-    }
+    func goToDetection() { currentStep = .detectCodex }
+    func continueAfterDetection() { currentStep = detection?.isInstalled == true ? .apiKey : .installCodex }
+    func skipInstallAndConfigure() { currentStep = .apiKey }
 
     func detectCodex() async {
         await performBusy("Detecting Codex.") {
             detection = await codexLocator.detectInstallation()
-            if detection?.isInstalled == true {
-                statusMessage = "Codex was found."
-            } else {
-                statusMessage = "Codex was not found in the common macOS locations."
-            }
+            statusMessage = detection?.isInstalled == true
+                ? "Codex was found."
+                : "Codex was not found in the common macOS locations."
         }
     }
 
-    func continueAfterDetection() {
-        if detection?.isInstalled == true {
-            currentStep = .apiKey
-        } else {
-            currentStep = .installCodex
-        }
+    func cancelSetup() {
+        sessionAPIKeyForTesting = nil
+        currentStep = .welcome
+        statusMessage = "Setup was cancelled before changing the Codex config."
     }
 
-    func installCodex(openDownloadPageOnFailure: Bool = false) async {
-        beginInstallStatus(
-            title: "Installing Codex CLI",
-            detail: "Downloading and running the standalone CLI installer. This may take a few minutes."
-        )
-        errorMessage = nil
-        codexInstallSucceeded = false
-        isBusy = true
-        statusMessage = "Installing Codex CLI."
-        let result = await codexInstaller.installCodex(openDownloadPageOnFailure: openDownloadPageOnFailure) { [weak self] message in
-            self?.recordInstallProgress(message)
-        }
-        detection = await codexLocator.detectInstallation()
-        codexInstallSucceeded = result.installed || detection?.isCLIInstalled == true
-        await refreshDashboard()
-        isBusy = false
-
-        if codexCLIAvailable {
-            statusMessage = "Codex CLI installation succeeded. Continue to API key setup."
-            finishInstallStatus(
-                title: "Codex CLI Installed",
-                detail: "The CLI is available. Continue setup when ready.",
-                severity: .pass
-            )
-        } else if result.openedInstallPage {
-            statusMessage = "Opened the official Codex page."
-            finishInstallStatus(
-                title: "Manual Install Needed",
-                detail: result.messages.last ?? "The automatic install did not complete, so the official Codex page was opened.",
-                severity: .warning
-            )
-        } else {
-            let detail = result.messages.last ?? "Codex installation did not complete."
-            statusMessage = detail
-            finishInstallStatus(
-                title: "Codex CLI Was Not Installed",
-                detail: detail,
-                severity: .warning
-            )
-        }
-    }
-
-    func skipInstallAndConfigure() {
-        currentStep = .apiKey
-    }
+    // MARK: - Guided & Manual Setup Steps
 
     func runRecommendedSetup() async {
         let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -372,13 +232,10 @@ final class SetupState: ObservableObject {
         errorMessage = nil
         statusMessage = "Starting recommended setup."
         showDashboard = false
-        installLog = []
         backupURL = nil
         lastConnectionTest = nil
         setupReceipt = nil
-        installStatusTitle = ""
-        installStatusDetail = ""
-        installStatusSeverity = nil
+        clearInstallStatus()
         defer { isBusy = false }
 
         do {
@@ -387,40 +244,27 @@ final class SetupState: ObservableObject {
 
             currentStep = .apiKey
             statusMessage = "Saving API key."
-            if selectedStorageMode == .keychain {
-                if !trimmedKey.isEmpty {
-                    try keychainManager.saveAPIKey(setupKey)
-                }
-                try launchAgentManager.installFiles()
-                let launchResult = await launchAgentManager.loadImmediately(apiKey: setupKey)
-                guard launchResult.succeeded else {
-                    throw SetupError.operationFailed(launchResult.message)
-                }
-                sessionAPIKeyForTesting = setupKey
-            } else {
-                sessionAPIKeyForTesting = setupKey
-            }
+            _ = try await configureCredentials(trimmedKey: trimmedKey, setupKey: setupKey)
             apiKey = ""
 
             currentStep = .backupConfig
             statusMessage = "Backing up existing Codex config."
-            let backupResult = try configManager.backupExistingConfigIfNeeded()
-            backupURL = backupResult.backupURL
+            backupURL = try configManager.backupExistingConfigIfNeeded().backupURL
 
             currentStep = .writeConfig
             statusMessage = "Writing recommended Codex config."
-            try configManager.writeFreshConfig(
+            try await configManager.writeFreshConfig(
                 storageMode: selectedStorageMode,
                 plaintextAPIKey: sessionAPIKeyForTesting,
                 model: selectedModel.id,
-                reasoningEffort: selectedReasoningEffort
+                reasoningEffort: selectedReasoningEffort,
+                extraCodexPaths: currentInstallation?.executablePathsForCatalog ?? []
             )
 
             currentStep = .testConnection
             statusMessage = "Testing UNC endpoint."
             let result = await endpointTester.test(apiKey: currentAPIKeyForTesting(), model: selectedModel.id)
             lastConnectionTest = result
-
             guard result.success else {
                 statusMessage = result.message
                 return
@@ -429,7 +273,6 @@ final class SetupState: ObservableObject {
             let installation = await codexLocator.detectInstallation()
             detection = installation
             setupReceipt = makeSetupReceipt(installation: installation)
-
             statusMessage = "Codex is configured for UNC."
             currentStep = .finish
         } catch {
@@ -450,23 +293,7 @@ final class SetupState: ObservableObject {
 
         await performBusy("Saving API key.") {
             workspaceDirectoryPath = workspaceManager.workspaceURL.path
-
-            if selectedStorageMode == .keychain {
-                if !trimmedKey.isEmpty {
-                    try keychainManager.saveAPIKey(setupKey)
-                }
-                try launchAgentManager.installFiles()
-                let launchResult = await launchAgentManager.loadImmediately(apiKey: setupKey)
-                guard launchResult.succeeded else {
-                    throw SetupError.operationFailed(launchResult.message)
-                }
-                sessionAPIKeyForTesting = setupKey
-                statusMessage = launchResult.message
-            } else {
-                sessionAPIKeyForTesting = setupKey
-                statusMessage = "Plaintext fallback selected. The API key will be written to config.toml."
-            }
-
+            statusMessage = try await configureCredentials(trimmedKey: trimmedKey, setupKey: setupKey)
             apiKey = ""
             prepareBackupStep()
             currentStep = .backupConfig
@@ -475,11 +302,9 @@ final class SetupState: ObservableObject {
 
     func prepareBackupStep() {
         hasExistingConfig = configManager.configExists
-        if hasExistingConfig {
-            statusMessage = "This installer will create a fresh Codex configuration. Your existing config will be backed up before changes are made."
-        } else {
-            statusMessage = "No existing Codex config was found."
-        }
+        statusMessage = hasExistingConfig
+            ? "This installer will create a fresh Codex configuration. Your existing config will be backed up before changes are made."
+            : "No existing Codex config was found."
     }
 
     func backupAndContinue() async {
@@ -491,18 +316,14 @@ final class SetupState: ObservableObject {
         }
     }
 
-    func cancelSetup() {
-        currentStep = .welcome
-        statusMessage = "Setup was cancelled before changing the Codex config."
-    }
-
     func writeFreshConfig() async {
         await performBusy("Writing fresh Codex config.") {
-            try configManager.writeFreshConfig(
+            try await configManager.writeFreshConfig(
                 storageMode: selectedStorageMode,
                 plaintextAPIKey: sessionAPIKeyForTesting,
                 model: selectedModel.id,
-                reasoningEffort: selectedReasoningEffort
+                reasoningEffort: selectedReasoningEffort,
+                extraCodexPaths: currentInstallation?.executablePathsForCatalog ?? []
             )
             statusMessage = "Wrote fresh Codex config at \(configManager.configURL.path)."
             currentStep = .testConnection
@@ -511,15 +332,15 @@ final class SetupState: ObservableObject {
 
     func testConnection() async {
         await performBusy("Testing UNC endpoint.") {
-            let key = currentAPIKeyForTesting()
-            let result = await endpointTester.test(apiKey: key, model: selectedModel.id)
+            let result = await endpointTester.test(apiKey: currentAPIKeyForTesting(), model: selectedModel.id)
             lastConnectionTest = result
+            dashboardSnapshot.lastConnectionTest = result
             if result.success {
                 let installation = await codexLocator.detectInstallation()
                 detection = installation
                 setupReceipt = makeSetupReceipt(installation: installation)
                 statusMessage = "UNC endpoint test succeeded."
-                currentStep = .finish
+                if !showDashboard { currentStep = .finish }
             } else {
                 statusMessage = result.message
             }
@@ -536,92 +357,161 @@ final class SetupState: ObservableObject {
         let installation = await codexLocator.detectInstallation()
         detection = installation
         setupReceipt = makeSetupReceipt(installation: installation)
-
         sessionAPIKeyForTesting = nil
         await refreshDashboard()
         showDashboard = true
     }
 
-    func installCodexCLI() async {
-        beginInstallStatus(
-            title: "Installing Codex CLI",
-            detail: "Downloading and running the standalone CLI installer. This may take a few minutes."
-        )
-        errorMessage = nil
-        codexInstallSucceeded = false
-        isBusy = true
-        statusMessage = "Installing Codex CLI."
-        let result = await codexInstaller.installCodex(openDownloadPageOnFailure: false) { [weak self] message in
-            self?.recordInstallProgress(message)
+    func finishSetupAndCleanupIfNeeded() async {
+        guard lastConnectionTest?.success == true else {
+            errorMessage = "Setup cannot be marked complete until the connection test succeeds."
+            currentStep = .testConnection
+            return
         }
-        let installation = await codexLocator.detectInstallation()
-        detection = installation
-        codexInstallSucceeded = result.installed || installation.isCLIInstalled
-        setupReceipt = makeSetupReceipt(installation: installation)
-        await refreshDashboard()
-        isBusy = false
 
-        if codexCLIAvailable {
-            statusMessage = "Codex CLI is installed. You can open Codex CLI from this screen."
-            finishInstallStatus(
-                title: "Codex CLI Installed",
-                detail: "Use Open Codex CLI to start it from \(workspaceDirectoryPath).",
-                severity: .pass
-            )
+        setupReceipt = makeSetupReceipt(installation: currentInstallation)
+        promptToSaveSetupReceiptIfWanted()
+        await autoLaunchCodexDesktopIfNeeded()
+
+        if moveInstallerToTrashOnFinish {
+            await performBusy("Finishing setup.") {
+                sessionAPIKeyForTesting = nil
+                switch await appCleanupManager.moveCurrentAppToTrashIfPossible() {
+                case .movedToTrash:
+                    statusMessage = "Setup complete. AI @ UNC ChatGPT Installer was moved to Trash."
+                case .notMoved(let reason):
+                    statusMessage = "Setup complete. The installer could not be moved to Trash automatically: \(reason)"
+                }
+                NSApp.terminate(nil)
+            }
         } else {
-            let detail = result.messages.last ?? "Codex CLI installation did not complete."
-            statusMessage = detail
-            finishInstallStatus(
-                title: "Codex CLI Was Not Installed",
-                detail: detail,
-                severity: .warning
-            )
+            await finishSetup()
         }
+    }
+
+    // MARK: - Codex CLI & ChatGPT Desktop Installers
+
+    func installCodex(openDownloadPageOnFailure: Bool = false) async {
+        await performInstall(
+            title: "Installing Codex CLI",
+            detail: "Downloading and running the standalone CLI installer. This may take a few minutes.",
+            busyStatus: "Installing Codex CLI.",
+            updatesReceipt: false,
+            install: { progress in
+                await self.codexInstaller.installCodex(openDownloadPageOnFailure: openDownloadPageOnFailure, progress: progress)
+            },
+            isAvailable: \.isCLIInstalled,
+            onSuccess: { _ in
+                ("Codex CLI installation succeeded. Continue to API key setup.",
+                 "Codex CLI Installed",
+                 "The CLI is available. Continue setup when ready.")
+            },
+            onManualFallback: {
+                ("Opened the official Codex page.",
+                 $0.messages.last ?? "The automatic install did not complete, so the official Codex page was opened.")
+            },
+            onFailure: {
+                ("Codex CLI Was Not Installed",
+                 $0.messages.last ?? "Codex installation did not complete.")
+            }
+        )
+    }
+
+    func installCodexCLI() async {
+        await performInstall(
+            title: "Installing Codex CLI",
+            detail: "Downloading and running the standalone CLI installer. This may take a few minutes.",
+            busyStatus: "Installing Codex CLI.",
+            updatesReceipt: true,
+            install: { progress in
+                await self.codexInstaller.installCodex(openDownloadPageOnFailure: false, progress: progress)
+            },
+            isAvailable: \.isCLIInstalled,
+            onSuccess: { _ in
+                ("Codex CLI is installed. You can open Codex CLI from this screen.",
+                 "Codex CLI Installed",
+                 "Use Open Codex CLI to start it from \(self.workspaceDirectoryPath).")
+            },
+            onManualFallback: {
+                ("Opened the official Codex page.",
+                 $0.messages.last ?? "The automatic install did not complete, so the official Codex page was opened.")
+            },
+            onFailure: {
+                ("Codex CLI Was Not Installed",
+                 $0.messages.last ?? "Codex CLI installation did not complete.")
+            }
+        )
     }
 
     func installCodexDesktopApp() async {
-        beginInstallStatus(
+        await performInstall(
             title: "Installing ChatGPT Desktop",
-            detail: "Downloading the Apple Silicon disk image. This may take a few minutes."
+            detail: "Downloading the Apple Silicon disk image. This may take a few minutes.",
+            busyStatus: "Installing ChatGPT Desktop.",
+            updatesReceipt: true,
+            install: { progress in
+                await self.codexInstaller.installCodexDesktopApp(progress: progress)
+            },
+            isAvailable: \.isDesktopInstalled,
+            onSuccess: { installation in
+                ("ChatGPT Desktop is installed. You can open it from this screen.",
+                 "ChatGPT Desktop Installed",
+                 installation.desktopAppPath ?? "The ChatGPT desktop app is installed.")
+            },
+            onManualFallback: {
+                ("Opened the official ChatGPT download page.",
+                 $0.messages.last ?? "The automatic desktop install did not complete, so the official ChatGPT download page was opened.")
+            },
+            onFailure: {
+                ("ChatGPT Desktop Was Not Installed",
+                 $0.messages.last ?? "ChatGPT Desktop installation did not complete.")
+            }
         )
-        errorMessage = nil
-        codexInstallSucceeded = false
-        isBusy = true
-        statusMessage = "Installing ChatGPT Desktop."
-        let result = await codexInstaller.installCodexDesktopApp { [weak self] message in
-            self?.recordInstallProgress(message)
-        }
-        let installation = await codexLocator.detectInstallation()
-        detection = installation
-        codexInstallSucceeded = result.installed || installation.isDesktopInstalled
-        setupReceipt = makeSetupReceipt(installation: installation)
-        await refreshDashboard()
-        isBusy = false
+    }
 
-        if codexDesktopAppAvailable {
-            statusMessage = "ChatGPT Desktop is installed. You can open it from this screen."
-            finishInstallStatus(
-                title: "ChatGPT Desktop Installed",
-                detail: installation.desktopAppPath ?? "The ChatGPT desktop app is installed.",
-                severity: .pass
-            )
-        } else if result.openedInstallPage {
-            statusMessage = "Opened the official ChatGPT download page."
-            finishInstallStatus(
-                title: "Manual Install Needed",
-                detail: result.messages.last ?? "The automatic desktop install did not complete, so the official ChatGPT download page was opened.",
-                severity: .warning
-            )
-        } else {
-            let detail = result.messages.last ?? "ChatGPT Desktop installation did not complete."
-            statusMessage = detail
-            finishInstallStatus(
-                title: "ChatGPT Desktop Was Not Installed",
-                detail: detail,
-                severity: .warning
-            )
+    func checkForCodexDesktopApp() async {
+        await performBusy("Checking for ChatGPT Desktop.") {
+            let installation = await codexLocator.detectInstallation()
+            detection = installation
+            setupReceipt = makeSetupReceipt(installation: installation)
+            statusMessage = installation.isDesktopInstalled
+                ? "ChatGPT Desktop was found. Continue to finish setup."
+                : "ChatGPT Desktop is not detected yet. Finish installing it, then click Check Again."
         }
     }
+
+    func continueAfterDesktopInstall() async {
+        await performBusy("Checking for ChatGPT Desktop.") {
+            let installation = await codexLocator.detectInstallation()
+            detection = installation
+            setupReceipt = makeSetupReceipt(installation: installation)
+            guard installation.isDesktopInstalled else {
+                currentStep = .installDesktopApp
+                statusMessage = "ChatGPT Desktop is not detected yet."
+                return
+            }
+            if lastConnectionTest?.success == true {
+                statusMessage = "ChatGPT Desktop is installed. Setup is ready to finish."
+                currentStep = .finish
+            } else {
+                statusMessage = "ChatGPT Desktop is installed. Continue to API key setup."
+                currentStep = .apiKey
+            }
+        }
+    }
+
+    func skipDesktopInstallForNow() {
+        setupReceipt = makeSetupReceipt(installation: currentInstallation)
+        if lastConnectionTest?.success == true {
+            statusMessage = "UNC config is ready. ChatGPT Desktop can be installed later from the dashboard."
+            currentStep = .finish
+        } else {
+            statusMessage = "ChatGPT Desktop skipped for now. Continue to API key setup."
+            currentStep = .apiKey
+        }
+    }
+
+    // MARK: - Workspace & Launch Actions
 
     func chooseWorkspaceDirectory() {
         let panel = NSOpenPanel()
@@ -658,102 +548,10 @@ final class SetupState: ObservableObject {
         }
     }
 
-    func checkForCodexDesktopApp() async {
-        await performBusy("Checking for ChatGPT Desktop.") {
-            let installation = await codexLocator.detectInstallation()
-            detection = installation
-            setupReceipt = makeSetupReceipt(installation: installation)
-
-            if installation.isDesktopInstalled {
-                statusMessage = "ChatGPT Desktop was found. Continue to finish setup."
-            } else {
-                statusMessage = "ChatGPT Desktop is not detected yet. Finish installing it, then click Check Again."
-            }
-        }
-    }
-
-    func continueAfterDesktopInstall() async {
-        await performBusy("Checking for ChatGPT Desktop.") {
-            let installation = await codexLocator.detectInstallation()
-            detection = installation
-            setupReceipt = makeSetupReceipt(installation: installation)
-
-            guard installation.isDesktopInstalled else {
-                currentStep = .installDesktopApp
-                statusMessage = "ChatGPT Desktop is not detected yet."
-                return
-            }
-
-            if lastConnectionTest?.success == true {
-                statusMessage = "ChatGPT Desktop is installed. Setup is ready to finish."
-                currentStep = .finish
-            } else {
-                statusMessage = "ChatGPT Desktop is installed. Continue to API key setup."
-                currentStep = .apiKey
-            }
-        }
-    }
-
-    func skipDesktopInstallForNow() {
-        setupReceipt = makeSetupReceipt(installation: detection ?? dashboardSnapshot.installation)
-        if lastConnectionTest?.success == true {
-            statusMessage = "UNC config is ready. ChatGPT Desktop can be installed later from the dashboard."
-            currentStep = .finish
-        } else {
-            statusMessage = "ChatGPT Desktop skipped for now. Continue to API key setup."
-            currentStep = .apiKey
-        }
-    }
-
-    func finishSetupAndCleanupIfNeeded() async {
-        guard lastConnectionTest?.success == true else {
-            errorMessage = "Setup cannot be marked complete until the connection test succeeds."
-            currentStep = .testConnection
-            return
-        }
-
-        setupReceipt = makeSetupReceipt(installation: detection ?? dashboardSnapshot.installation)
-        promptToSaveSetupReceiptIfWanted()
-
-        await autoLaunchCodexDesktopIfNeeded()
-
-        if moveInstallerToTrashOnFinish {
-            await performBusy("Finishing setup.") {
-                sessionAPIKeyForTesting = nil
-                let cleanupResult = await appCleanupManager.moveCurrentAppToTrashIfPossible()
-                switch cleanupResult {
-                case .movedToTrash:
-                    statusMessage = "Setup complete. AI @ UNC ChatGPT Installer was moved to Trash."
-                case .notMoved(let reason):
-                    statusMessage = "Setup complete. The installer could not be moved to Trash automatically: \(reason)"
-                }
-                NSApp.terminate(nil)
-            }
-        } else {
-            await finishSetup()
-        }
-    }
-
-    func refreshDashboard() async {
-        let installation = await codexLocator.detectInstallation()
-        let summary = configManager.readSummary()
-        let launchStatus = await launchAgentManager.status()
-        detection = installation
-        dashboardSnapshot = DashboardSnapshot(
-            installation: installation,
-            configSummary: summary,
-            keychainKeyExists: keychainManager.apiKeyExists(),
-            launchAgentStatus: launchStatus,
-            recommendedStatus: recommendedConfigManager.status(for: summary),
-            lastConnectionTest: lastConnectionTest
-        )
-    }
-
     func openCodexDesktopApp() async {
         errorMessage = nil
         let installation = await codexLocator.detectInstallation()
         detection = installation
-        codexInstallSucceeded = installation.isInstalled
         setupReceipt = makeSetupReceipt(installation: installation)
 
         guard let appPath = installation.desktopAppPath else {
@@ -761,9 +559,8 @@ final class SetupState: ObservableObject {
             return
         }
 
-        let url = URL(fileURLWithPath: appPath)
         do {
-            try await openApplication(at: url)
+            try await openApplication(at: URL(fileURLWithPath: appPath))
             statusMessage = "Opened ChatGPT Desktop."
         } catch {
             errorMessage = "Could not open ChatGPT Desktop: \(error.localizedDescription)"
@@ -774,7 +571,6 @@ final class SetupState: ObservableObject {
         errorMessage = nil
         let installation = await codexLocator.detectInstallation()
         detection = installation
-        codexInstallSucceeded = installation.isInstalled
         setupReceipt = makeSetupReceipt(installation: installation)
 
         guard let cliPath = installation.cliPath else {
@@ -782,21 +578,16 @@ final class SetupState: ObservableObject {
             return
         }
 
-        let workspaceURL: URL
         do {
-            workspaceURL = try workspaceManager.ensureWorkspaceDirectory()
+            let workspaceURL = try workspaceManager.ensureWorkspaceDirectory()
             workspaceDirectoryPath = workspaceURL.path
+            await launchCLIInTerminal(cliPath: cliPath, workspaceURL: workspaceURL)
         } catch {
             errorMessage = "Could not prepare workspace folder: \(error.localizedDescription)"
-            return
         }
-
-        await launchCLIInTerminal(cliPath: cliPath, workspaceURL: workspaceURL)
     }
 
-    func openConfigFolder() {
-        NSWorkspace.shared.open(configManager.configDirectory)
-    }
+    func openConfigFolder() { NSWorkspace.shared.open(configManager.configDirectory) }
 
     func revealBackup() {
         guard let backupURL else {
@@ -806,13 +597,32 @@ final class SetupState: ObservableObject {
         NSWorkspace.shared.activateFileViewerSelecting([backupURL])
     }
 
+    // MARK: - Dashboard & Maintenance Actions
+
+    func refreshDashboard() async {
+        async let installationTask = codexLocator.detectInstallation()
+        async let launchStatusTask = launchAgentManager.status()
+        let summary = configManager.readSummary()
+        let keyExists = keychainManager.apiKeyExists()
+        let installation = await installationTask
+
+        detection = installation
+        dashboardSnapshot = DashboardSnapshot(
+            installation: installation,
+            configSummary: summary,
+            keychainKeyExists: keyExists,
+            launchAgentStatus: await launchStatusTask,
+            recommendedStatus: recommendedConfigManager.status(for: summary),
+            lastConnectionTest: lastConnectionTest
+        )
+    }
+
     func reloadLaunchAgent() async {
         await performBusy("Reloading LaunchAgent.") {
-            let result = await launchAgentManager.reload()
+            let existingKey = try? keychainManager.readAPIKey()
+            let result = await launchAgentManager.reload(apiKey: existingKey)
             statusMessage = result.message
-            if !result.succeeded {
-                throw SetupError.operationFailed(result.message)
-            }
+            if !result.succeeded { throw SetupError.operationFailed(result.message) }
             await refreshDashboard()
         }
     }
@@ -821,39 +631,30 @@ final class SetupState: ObservableObject {
         showDashboard = false
         currentStep = .apiKey
         apiKey = ""
+        sessionAPIKeyForTesting = nil
         errorMessage = nil
         statusMessage = "Enter a new UNC Azure OpenAI API key."
     }
 
     func resetCodexConfigFromDashboard() async {
-        await performBusy("Resetting Codex config.") {
-            let previousSummary = configManager.readSummary()
-            let token = configManager.readPlaintextBearerToken()
-            let mode: APIKeyStorageMode = previousSummary.usesPlaintextBearerToken && token != nil ? .plaintextConfig : .keychain
-            let result = try configManager.backupExistingConfigIfNeeded()
-            backupURL = result.backupURL
-            try configManager.writeFreshConfig(
-                storageMode: mode,
-                plaintextAPIKey: token,
-                model: selectedModel.id,
-                reasoningEffort: selectedReasoningEffort
-            )
-            statusMessage = "Codex config was reset. \(result.message)"
-            await refreshDashboard()
-        }
+        await rewriteConfigPreservingStorageMode(busyMessage: "Resetting Codex config.", successPrefix: "Codex config was reset.")
+    }
+
+    func updateRecommendedConfiguration() async {
+        await rewriteConfigPreservingStorageMode(
+            busyMessage: "Updating recommended configuration.",
+            successPrefix: "Updated Codex config to the recommended settings."
+        )
     }
 
     func uninstallCodexDesktopApp() async {
         guard confirmDestructiveAction(
             title: "Uninstall ChatGPT Desktop?",
             message: "This moves ChatGPT.app or Codex.app to Trash when it is installed in /Applications or ~/Applications."
-        ) else {
-            return
-        }
+        ) else { return }
 
         await performBusy("Uninstalling ChatGPT Desktop.") {
-            let message = try await uninstallDesktopAppIfPresent()
-            statusMessage = message
+            statusMessage = try await uninstallDesktopAppIfPresent()
             await refreshDashboard()
         }
     }
@@ -862,13 +663,10 @@ final class SetupState: ObservableObject {
         guard confirmDestructiveAction(
             title: "Uninstall Codex CLI?",
             message: "This removes the standalone codex command only when it is installed in a known user-owned location."
-        ) else {
-            return
-        }
+        ) else { return }
 
         await performBusy("Uninstalling Codex CLI.") {
-            let message = try await uninstallCLIIfPresent()
-            statusMessage = message
+            statusMessage = try await uninstallCLIIfPresent()
             await refreshDashboard()
         }
     }
@@ -877,20 +675,19 @@ final class SetupState: ObservableObject {
         guard confirmDestructiveAction(
             title: "Uninstall all UNC ChatGPT/Codex setup?",
             message: "This removes UNC credentials, LaunchAgent files, installer support files, restores or removes the active Codex config, and removes detected app/CLI installs from safe locations. Project parent folders and user files are not deleted."
-        ) else {
-            return
-        }
+        ) else { return }
 
         await performBusy("Uninstalling UNC setup.") {
-            var messages: [String] = []
-            messages.append((try? await uninstallDesktopAppIfPresent()) ?? "ChatGPT Desktop could not be removed automatically.")
-            messages.append((try? await uninstallCLIIfPresent()) ?? "Codex CLI could not be removed automatically.")
+            let desktopMsg = (try? await uninstallDesktopAppIfPresent()) ?? "ChatGPT Desktop could not be removed automatically."
+            let cliMsg = (try? await uninstallCLIIfPresent()) ?? "Codex CLI could not be removed automatically."
             try keychainManager.deleteAPIKey()
             try await launchAgentManager.removeInstallation()
             let configResult = try configManager.uninstallUNCConfig()
             try configManager.removeInstallerSupportFiles()
-            messages.append(configResult.message)
-            statusMessage = "Uninstall complete. \(messages.joined(separator: " "))"
+            sessionAPIKeyForTesting = nil
+            lastConnectionTest = nil
+            setupReceipt = nil
+            statusMessage = "Uninstall complete. \([desktopMsg, cliMsg, configResult.message].joined(separator: " "))"
             await refreshDashboard()
         }
     }
@@ -904,36 +701,10 @@ final class SetupState: ObservableObject {
         }
     }
 
-    func updateRecommendedConfiguration() async {
-        await performBusy("Updating recommended configuration.") {
-            let token = configManager.readPlaintextBearerToken()
-            let summary = configManager.readSummary()
-            let mode: APIKeyStorageMode = summary.usesPlaintextBearerToken && token != nil ? .plaintextConfig : .keychain
-            let result = try configManager.backupExistingConfigIfNeeded()
-            backupURL = result.backupURL
-            try configManager.writeFreshConfig(
-                storageMode: mode,
-                plaintextAPIKey: token,
-                model: selectedModel.id,
-                reasoningEffort: selectedReasoningEffort
-            )
-            statusMessage = "Updated Codex config to the recommended settings. \(result.message)"
-            await refreshDashboard()
-        }
-    }
-
     func sendSupportReport() async {
-        if diagnostics.isEmpty {
-            await runDiagnostics()
-        }
-
-        let report = [
-            setupReceiptText,
-            diagnosticReport.plainText
-        ].joined(separator: "\n\n")
-
+        if diagnostics.isEmpty { await runDiagnostics() }
         do {
-            try supportReportManager.openMail(report: report)
+            try supportReportManager.openMail(report: [setupReceiptText, diagnosticReport.plainText].joined(separator: "\n\n"))
             statusMessage = "Opened a support email with the diagnostic report."
         } catch {
             errorMessage = error.localizedDescription
@@ -956,11 +727,9 @@ final class SetupState: ObservableObject {
         panel.canChooseFiles = true
         panel.directoryURL = configManager.configDirectory
 
-        if panel.runModal() == .OK {
-            selectedRestoreBackupURL = panel.url
-            if let url = panel.url, !availableBackupURLs.contains(url) {
-                availableBackupURLs.insert(url, at: 0)
-            }
+        if panel.runModal() == .OK, let url = panel.url {
+            selectedRestoreBackupURL = url
+            if !availableBackupURLs.contains(url) { availableBackupURLs.insert(url, at: 0) }
         }
     }
 
@@ -971,12 +740,92 @@ final class SetupState: ObservableObject {
         }
 
         await performBusy("Resetting AI @ UNC ChatGPT Installer configuration.") {
-            let restoreBackup = try configManager.restoreBackup(from: selectedRestoreBackupURL)
-            backupURL = restoreBackup.backupURL
+            backupURL = try configManager.restoreBackup(from: selectedRestoreBackupURL).backupURL
             try keychainManager.deleteAPIKey()
             try await launchAgentManager.removeInstallation()
+            sessionAPIKeyForTesting = nil
+            lastConnectionTest = nil
+            setupReceipt = nil
             statusMessage = "Reset complete. Restored \(selectedRestoreBackupURL.lastPathComponent)."
             showResetEverythingSheet = false
+            await refreshDashboard()
+        }
+    }
+
+    // MARK: - Private Helpers
+
+    private func configureCredentials(trimmedKey: String, setupKey: String) async throws -> String {
+        guard selectedStorageMode == .keychain else {
+            sessionAPIKeyForTesting = setupKey
+            return "Plaintext fallback selected. The API key will be written to config.toml."
+        }
+
+        if !trimmedKey.isEmpty {
+            try keychainManager.saveAPIKey(setupKey)
+        }
+        let plistChanged = try launchAgentManager.installFiles()
+        let launchResult = await launchAgentManager.loadImmediately(apiKey: setupKey, forceRebootstrap: plistChanged)
+        guard launchResult.succeeded else { throw SetupError.operationFailed(launchResult.message) }
+        sessionAPIKeyForTesting = setupKey
+        return launchResult.message
+    }
+
+    private func performInstall(
+        title: String,
+        detail: String,
+        busyStatus: String,
+        updatesReceipt: Bool,
+        install: (@escaping @MainActor (String) -> Void) async -> CodexInstallResult,
+        isAvailable: KeyPath<CodexInstallation, Bool>,
+        onSuccess: (CodexInstallation) -> (status: String, title: String, detail: String),
+        onManualFallback: (CodexInstallResult) -> (status: String, detail: String),
+        onFailure: (CodexInstallResult) -> (title: String, detail: String)
+    ) async {
+        beginInstallStatus(title: title, detail: detail)
+        errorMessage = nil
+        isBusy = true
+        statusMessage = busyStatus
+
+        let result = await install { [weak self] message in self?.recordInstallProgress(message) }
+        let installation = await codexLocator.detectInstallation()
+        detection = installation
+        if installation[keyPath: isAvailable] {
+            await configManager.refreshModelCatalogIfNeeded(extraCodexPaths: installation.executablePathsForCatalog)
+        }
+        if updatesReceipt { setupReceipt = makeSetupReceipt(installation: installation) }
+        await refreshDashboard()
+        isBusy = false
+
+        if installation[keyPath: isAvailable] {
+            let outcome = onSuccess(installation)
+            statusMessage = outcome.status
+            finishInstallStatus(title: outcome.title, detail: outcome.detail, severity: .pass)
+        } else if result.openedInstallPage {
+            let outcome = onManualFallback(result)
+            statusMessage = outcome.status
+            finishInstallStatus(title: "Manual Install Needed", detail: outcome.detail, severity: .warning)
+        } else {
+            let outcome = onFailure(result)
+            statusMessage = outcome.detail
+            finishInstallStatus(title: outcome.title, detail: outcome.detail, severity: .warning)
+        }
+    }
+
+    private func rewriteConfigPreservingStorageMode(busyMessage: String, successPrefix: String) async {
+        await performBusy(busyMessage) {
+            let previousSummary = configManager.readSummary()
+            let token = configManager.readPlaintextBearerToken()
+            let mode: APIKeyStorageMode = previousSummary.usesPlaintextBearerToken && token != nil ? .plaintextConfig : .keychain
+            let result = try configManager.backupExistingConfigIfNeeded()
+            backupURL = result.backupURL
+            try await configManager.writeFreshConfig(
+                storageMode: mode,
+                plaintextAPIKey: token,
+                model: selectedModel.id,
+                reasoningEffort: selectedReasoningEffort,
+                extraCodexPaths: currentInstallation?.executablePathsForCatalog ?? []
+            )
+            statusMessage = "\(successPrefix) \(result.message)"
             await refreshDashboard()
         }
     }
@@ -989,9 +838,7 @@ final class SetupState: ObservableObject {
     }
 
     private func apiKeyForSetup(trimmedKey: String) throws -> String {
-        if !trimmedKey.isEmpty {
-            return trimmedKey
-        }
+        if !trimmedKey.isEmpty { return trimmedKey }
 
         if selectedStorageMode == .keychain {
             do {
@@ -1001,37 +848,37 @@ final class SetupState: ObservableObject {
             }
         }
 
-        if let plaintextToken = configManager.readPlaintextBearerToken(),
-           !plaintextToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return plaintextToken
+        if let token = configManager.readPlaintextBearerToken()?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty {
+            return token
         }
 
         throw SetupError.operationFailed("Enter a UNC Azure OpenAI API key before continuing.")
     }
 
     private func normalizeReasoningForSelectedModel() {
-        if selectedModel.supportsReasoningSelection {
-            if let selectedReasoningEffort,
-               selectedModel.selectableReasoningEfforts.contains(selectedReasoningEffort) {
-                return
-            }
-            selectedReasoningEffort = selectedModel.defaultReasoningEffort ?? selectedModel.selectableReasoningEfforts.first
-        } else {
+        guard selectedModel.supportsReasoningSelection else {
             selectedReasoningEffort = nil
+            return
         }
+        if let selectedReasoningEffort, selectedModel.selectableReasoningEfforts.contains(selectedReasoningEffort) {
+            return
+        }
+        selectedReasoningEffort = selectedModel.defaultReasoningEffort ?? selectedModel.selectableReasoningEfforts.first
     }
 
     private func syncSelections(from summary: ConfigSummary) {
-        if let model = CodexModel.approvedModel(id: summary.model) {
-            selectedModel = model
-        }
+        if let model = CodexModel.approvedModel(id: summary.model) { selectedModel = model }
 
-        if let rawReasoningEffort = summary.reasoningEffort,
-           let reasoningEffort = CodexReasoningEffort(rawValue: rawReasoningEffort),
-           selectedModel.selectableReasoningEfforts.contains(reasoningEffort) {
-            selectedReasoningEffort = reasoningEffort
+        if let raw = summary.reasoningEffort,
+           let effort = CodexReasoningEffort(rawValue: raw),
+           selectedModel.selectableReasoningEfforts.contains(effort) {
+            selectedReasoningEffort = effort
         } else {
             normalizeReasoningForSelectedModel()
+        }
+
+        if summary.exists {
+            usePlaintextFallback = summary.usesPlaintextBearerToken && !summary.usesEnvironmentKey
         }
     }
 
@@ -1046,61 +893,40 @@ final class SetupState: ObservableObject {
     }
 
     private func uninstallDesktopAppIfPresent() async throws -> String {
-        let installation = await codexLocator.detectInstallation()
-        guard let appPath = installation.desktopAppPath else {
+        guard let appPath = (await codexLocator.detectInstallation()).desktopAppPath else {
             return "ChatGPT Desktop was not installed."
         }
-
         let appURL = URL(fileURLWithPath: appPath)
         guard isSafeDesktopAppURL(appURL) else {
             throw SetupError.operationFailed("Refusing to remove app outside /Applications or ~/Applications: \(appPath)")
         }
-
-        let result = await appCleanupManager.moveToTrash(appURL)
-        switch result {
-        case .movedToTrash:
-            return "\(appURL.lastPathComponent) was moved to Trash."
-        case .notMoved(let reason):
-            throw SetupError.operationFailed("Could not move \(appURL.lastPathComponent) to Trash: \(reason)")
+        switch await appCleanupManager.moveToTrash(appURL) {
+        case .movedToTrash: return "\(appURL.lastPathComponent) was moved to Trash."
+        case .notMoved(let reason): throw SetupError.operationFailed("Could not move \(appURL.lastPathComponent) to Trash: \(reason)")
         }
     }
 
     private func uninstallCLIIfPresent() async throws -> String {
-        let installation = await codexLocator.detectInstallation()
-        guard let cliPath = installation.cliPath else {
+        guard let cliPath = (await codexLocator.detectInstallation()).cliPath else {
             return "Codex CLI was not installed."
         }
-
         guard isSafeCLIPath(cliPath) else {
             throw SetupError.operationFailed("Refusing to remove Codex CLI outside a known standalone install location: \(cliPath)")
         }
-
         try FileManager.default.removeItem(atPath: cliPath)
         return "Codex CLI was removed from \(cliPath)."
     }
 
     private func isSafeDesktopAppURL(_ url: URL) -> Bool {
-        guard ["ChatGPT.app", "Codex.app"].contains(url.lastPathComponent) else {
-            return false
-        }
-
+        guard CodexLocator.desktopAppBundleNames.contains(url.lastPathComponent) else { return false }
         let parentPath = url.deletingLastPathComponent().standardizedFileURL.path
-        let homeApplicationsPath = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Applications", isDirectory: true)
-            .standardizedFileURL
-            .path
-
-        return parentPath == "/Applications" || parentPath == homeApplicationsPath
+        let homeApps = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications", isDirectory: true).standardizedFileURL.path
+        return parentPath == "/Applications" || parentPath == homeApps
     }
 
     private func isSafeCLIPath(_ path: String) -> Bool {
-        let url = URL(fileURLWithPath: path).standardizedFileURL
         let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
-        let allowedPaths = [
-            "\(home)/.local/bin/codex"
-        ]
-
-        return allowedPaths.contains(url.path)
+        return URL(fileURLWithPath: path).standardizedFileURL.path == "\(home)/.local/bin/codex"
     }
 
     private func makeSetupReceipt(installation: CodexInstallation?) -> SetupReceipt {
@@ -1131,10 +957,7 @@ final class SetupState: ObservableObject {
         alert.alertStyle = .informational
         alert.addButton(withTitle: "Save Receipt")
         alert.addButton(withTitle: "Not Now")
-
-        guard alert.runModal() == .alertFirstButtonReturn else {
-            return
-        }
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
 
         let panel = NSSavePanel()
         panel.title = "Save Setup Receipt"
@@ -1142,10 +965,7 @@ final class SetupState: ObservableObject {
         panel.nameFieldStringValue = defaultSetupReceiptFilename()
         panel.canCreateDirectories = true
         panel.directoryURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
-
-        guard panel.runModal() == .OK, let url = panel.url else {
-            return
-        }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
 
         do {
             try setupReceiptText.write(to: url, atomically: true, encoding: .utf8)
@@ -1167,14 +987,10 @@ final class SetupState: ObservableObject {
 
     private func autoLaunchCodexDesktopIfNeeded() async {
         guard launchCodexAfterSetup else { return }
-
         let installation = await codexLocator.detectInstallation()
         detection = installation
         setupReceipt = makeSetupReceipt(installation: installation)
-
-        guard let appPath = installation.desktopAppPath else {
-            return
-        }
+        guard let appPath = installation.desktopAppPath else { return }
 
         do {
             try await openApplication(at: URL(fileURLWithPath: appPath))
@@ -1182,6 +998,13 @@ final class SetupState: ObservableObject {
         } catch {
             statusMessage = "Setup complete, but ChatGPT Desktop could not be opened automatically."
         }
+    }
+
+    private func clearInstallStatus() {
+        installLog = []
+        installStatusTitle = ""
+        installStatusDetail = ""
+        installStatusSeverity = nil
     }
 
     private func beginInstallStatus(title: String, detail: String) {
@@ -1223,16 +1046,17 @@ final class SetupState: ObservableObject {
             workspacePath: workspaceURL.path,
             shouldLoadKeychainAPIKey: configManager.readSummary().usesEnvironmentKey
         )
-        let escaped = command.replacingOccurrences(of: "\"", with: "\\\"")
         let script = """
-        tell application "Terminal"
-            activate
-            do script "\(escaped)"
-        end tell
+        on run argv
+            tell application "Terminal"
+                activate
+                do script (item 1 of argv)
+            end tell
+        end run
         """
 
         do {
-            let result = try await runner.run(executable: "/usr/bin/osascript", arguments: ["-e", script])
+            let result = try await runner.run(executable: "/usr/bin/osascript", arguments: ["-e", script, "--", command])
             if result.succeeded {
                 statusMessage = "Opened Codex CLI in Terminal in \(workspaceURL.path)."
             } else {
@@ -1244,41 +1068,33 @@ final class SetupState: ObservableObject {
     }
 
     private func cliLaunchCommand(cliPath: String, workspacePath: String, shouldLoadKeychainAPIKey: Bool) -> String {
-        var commands = [
-            "cd \(shellQuoted(workspacePath)) || exit 1"
-        ]
-
+        var commands = ["cd \(shellQuoted(workspacePath)) || exit 1"]
         if shouldLoadKeychainAPIKey {
             commands.append("KEY=\"$(/usr/bin/security find-generic-password -s \(shellQuoted(KeychainManager.serviceName)) -a \"$(/usr/bin/id -un)\" -w 2>/dev/null || true)\"")
             commands.append("if [ -z \"$KEY\" ]; then echo \(shellQuoted("\(KeychainManager.serviceName) was not found in Keychain. Re-run setup or use the plaintext fallback.")); exit 1; fi")
             commands.append("export \(KeychainManager.serviceName)=\"$KEY\"")
             commands.append("unset KEY")
         }
-
         if let codexHomeEnvironmentValue {
             commands.append("export \(CodexHomeLocation.environmentVariableName)=\(shellQuoted(codexHomeEnvironmentValue))")
         }
-
         commands.append(shellQuoted(cliPath))
         return commands.joined(separator: "; ")
     }
 
     private func openApplication(at url: URL) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
-            let configuration = NSWorkspace.OpenConfiguration()
-            if let codexHomeEnvironmentValue {
-                var environment = ProcessInfo.processInfo.environment
-                environment[CodexHomeLocation.environmentVariableName] = codexHomeEnvironmentValue
-                configuration.environment = environment
+        let configuration = NSWorkspace.OpenConfiguration()
+        if let codexHomeEnvironmentValue {
+            var environment = ProcessInfo.processInfo.environment
+            environment[CodexHomeLocation.environmentVariableName] = codexHomeEnvironmentValue
+            if let liveKey = await launchAgentManager.currentEnvironmentValue() {
+                environment[KeychainManager.serviceName] = liveKey
+            } else {
+                environment.removeValue(forKey: KeychainManager.serviceName)
             }
-            NSWorkspace.shared.openApplication(at: url, configuration: configuration) { _, error in
-                if let error {
-                    continuation.resume(throwing: error)
-                } else {
-                    continuation.resume(returning: ())
-                }
-            }
+            configuration.environment = environment
         }
+        _ = try await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
     }
 
     private var codexHomeEnvironmentValue: String? {
@@ -1295,8 +1111,7 @@ enum SetupError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .operationFailed(let message):
-            return message
+        case .operationFailed(let message): return message
         }
     }
 }

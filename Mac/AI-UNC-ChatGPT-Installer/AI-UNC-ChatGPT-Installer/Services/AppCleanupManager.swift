@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 
 @MainActor
-final class AppCleanupManager: @unchecked Sendable {
+final class AppCleanupManager {
     func moveCurrentAppToTrashIfPossible() async -> AppCleanupResult {
         let appURL = Bundle.main.bundleURL
         guard appURL.pathExtension == "app" else {
@@ -13,7 +13,7 @@ final class AppCleanupManager: @unchecked Sendable {
     }
 
     func moveToTrash(_ url: URL) async -> AppCleanupResult {
-        await withCheckedContinuation { (continuation: CheckedContinuation<AppCleanupResult, Never>) in
+        await withCheckedContinuation { continuation in
             NSWorkspace.shared.recycle([url]) { _, error in
                 if let error {
                     continuation.resume(returning: .notMoved(error.localizedDescription))

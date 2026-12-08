@@ -329,17 +329,7 @@ struct DashboardView: View {
     }
 
     private var reasoningEffortIsValid: Bool {
-        let summary = state.dashboardSnapshot.configSummary
-        guard let model = CodexModel.approvedModel(id: summary.model) else {
-            return false
-        }
-        guard let value = summary.reasoningEffort else {
-            return !model.supportsReasoningSelection
-        }
-        guard let effort = CodexReasoningEffort(rawValue: value) else {
-            return false
-        }
-        return model.supportedReasoningEfforts.isEmpty ? false : model.supportedReasoningEfforts.contains(effort)
+        state.dashboardSnapshot.configSummary.hasValidReasoningEffort
     }
 
     private func actionLabel(_ title: String, systemImage: String) -> some View {

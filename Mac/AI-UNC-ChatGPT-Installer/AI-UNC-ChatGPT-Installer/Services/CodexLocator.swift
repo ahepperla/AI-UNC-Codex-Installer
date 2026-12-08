@@ -20,10 +20,33 @@ struct CodexInstallation: Equatable, Sendable {
     var isInstalled: Bool {
         isCLIInstalled || isDesktopInstalled
     }
+
+    var executablePathsForCatalog: [String] {
+        var paths: [String] = []
+        if let cliPath {
+            paths.append(cliPath)
+        }
+        if let desktopAppPath {
+            paths.append(
+                URL(fileURLWithPath: desktopAppPath, isDirectory: true)
+                    .appendingPathComponent("Contents/Resources/codex")
+                    .path
+            )
+        }
+        return paths
+    }
 }
 
 final class CodexLocator: @unchecked Sendable {
-    private static let desktopAppBundleNames = ["ChatGPT.app", "Codex.app"]
+    static let desktopAppBundleNames = ["ChatGPT.app", "Codex.app"]
+
+    static func commonCLIPaths(home: String = NSHomeDirectory()) -> [String] {
+        [
+            "/usr/local/bin/codex",
+            "/opt/homebrew/bin/codex",
+            "\(home)/.local/bin/codex"
+        ]
+    }
 
     private let runner: ProcessRunner
     private let fileManager: FileManager
@@ -34,25 +57,22 @@ final class CodexLocator: @unchecked Sendable {
     }
 
     func detectInstallation() async -> CodexInstallation {
-        let cliPath = await findCLIPath()
-        let appPath = await findDesktopAppPath()
-        let version = await findVersion(cliPath: cliPath, desktopAppPath: appPath)
+        async let cliPath = findCLIPath()
+        async let appPath = findDesktopAppPath()
+        let detectedCLI = await cliPath
+        let detectedApp = await appPath
+        let version = await findVersion(cliPath: detectedCLI, desktopAppPath: detectedApp)
 
         return CodexInstallation(
-            cliPath: cliPath,
-            desktopAppPath: appPath,
+            cliPath: detectedCLI,
+            desktopAppPath: detectedApp,
             version: version
         )
     }
 
     private func findCLIPath() async -> String? {
-        let commonPaths = [
-            "/usr/local/bin/codex",
-            "/opt/homebrew/bin/codex",
-            "\(NSHomeDirectory())/.local/bin/codex"
-        ]
-
-        if let path = commonPaths.first(where: { isUsableCLIPath($0) }) {
+        let home = fileManager.homeDirectoryForCurrentUser.path
+        if let path = Self.commonCLIPaths(home: home).first(where: { isUsableCLIPath($0) }) {
             return path
         }
 
@@ -60,31 +80,31 @@ final class CodexLocator: @unchecked Sendable {
             return path
         }
 
-        guard fileManager.isExecutableFile(atPath: "/usr/bin/which") else {
+        guard fileManager.isExecutableFile(atPath: "/usr/bin/which"),
+              let result = try? await runner.run(executable: "/usr/bin/which", arguments: ["codex"]),
+              result.succeeded else {
             return nil
         }
 
-        do {
-            let result = try await runner.run(executable: "/usr/bin/which", arguments: ["codex"])
-            let path = result.standardOutput.trimmingCharacters(in: .whitespacesAndNewlines)
-            return result.succeeded && isUsableCLIPath(path) ? path : nil
-        } catch {
-            return nil
-        }
+        let path = result.standardOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+        return isUsableCLIPath(path) ? path : nil
     }
 
     private func findCLIPathFromLoginShell() async -> String? {
-        guard fileManager.isExecutableFile(atPath: "/bin/zsh") else {
+        guard fileManager.isExecutableFile(atPath: "/bin/zsh"),
+              let result = try? await runner.run(executable: "/bin/zsh", arguments: ["-lc", "command -v codex"]),
+              result.succeeded else {
             return nil
         }
 
-        do {
-            let result = try await runner.run(executable: "/bin/zsh", arguments: ["-lc", "command -v codex"])
-            let path = result.standardOutput.trimmingCharacters(in: .whitespacesAndNewlines)
-            return result.succeeded && isUsableCLIPath(path) ? path : nil
-        } catch {
-            return nil
-        }
+        // Scan from the last line in case shell startup scripts printed banners to stdout.
+        let candidates = result.standardOutput
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { $0.hasPrefix("/") }
+            .reversed()
+
+        return candidates.first(where: { isUsableCLIPath($0) })
     }
 
     private func isUsableCLIPath(_ path: String) -> Bool {
@@ -106,13 +126,13 @@ final class CodexLocator: @unchecked Sendable {
     private func findDesktopAppPath() async -> String? {
         let applicationDirectories = [
             "/Applications",
-            "\(NSHomeDirectory())/Applications"
+            fileManager.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path
         ]
 
         for directory in applicationDirectories {
             for appBundleName in Self.desktopAppBundleNames {
                 let canonicalPath = "\(directory)/\(appBundleName)"
-                if fileManager.fileExists(atPath: canonicalPath) {
+                if isUsableDesktopAppPath(canonicalPath) {
                     return canonicalPath
                 }
             }
@@ -128,7 +148,7 @@ final class CodexLocator: @unchecked Sendable {
                     }
                 })
                 .map({ "\(directory)/\($0)" })
-                .first(where: { fileManager.fileExists(atPath: $0) }) {
+                .first(where: { isUsableDesktopAppPath($0) }) {
                 return appPath
             }
         }
@@ -146,9 +166,9 @@ final class CodexLocator: @unchecked Sendable {
             }
 
             if let path = result.standardOutput
-                .split(separator: "\n")
-                .map(String.init)
-                .first(where: { fileManager.fileExists(atPath: $0) }) {
+                .components(separatedBy: .newlines)
+                .map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+                .first(where: { isUsableDesktopAppPath($0) }) {
                 return path
             }
         }
@@ -156,31 +176,44 @@ final class CodexLocator: @unchecked Sendable {
         return nil
     }
 
+    private func isUsableDesktopAppPath(_ path: String) -> Bool {
+        guard !path.isEmpty else { return false }
+
+        let standardized = URL(fileURLWithPath: path).standardizedFileURL.path
+        let lowercased = standardized.lowercased()
+        if lowercased.contains("/.trash/") ||
+            lowercased.hasPrefix("/volumes/") ||
+            lowercased.contains(".previous-") ||
+            lowercased.contains(".installing-") {
+            return false
+        }
+
+        let infoPlistPath = URL(fileURLWithPath: standardized, isDirectory: true)
+            .appendingPathComponent("Contents/Info.plist")
+            .path
+        return fileManager.fileExists(atPath: infoPlistPath)
+    }
+
     private func findVersion(cliPath: String?, desktopAppPath: String?) async -> String? {
         if let cliPath {
             for arguments in [["--version"], ["version"], ["-V"]] {
-                do {
-                    let result = try await runner.run(executable: cliPath, arguments: arguments)
-                    let text = result.combinedOutput
-                        .split(separator: "\n")
-                        .map(String.init)
-                        .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-
-                    if result.succeeded, let text {
-                        return text
-                    }
-                } catch {
+                guard let result = try? await runner.run(executable: cliPath, arguments: arguments),
+                      result.succeeded else {
                     continue
+                }
+                if let text = result.combinedOutput
+                    .split(separator: "\n")
+                    .map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+                    .first(where: { !$0.isEmpty }) {
+                    return text
                 }
             }
         }
 
         if let desktopAppPath {
-            let infoURL = URL(fileURLWithPath: desktopAppPath)
-                .appendingPathComponent("Contents")
-                .appendingPathComponent("Info.plist")
-            if let bundle = Bundle(url: URL(fileURLWithPath: desktopAppPath)),
-               let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+            let appURL = URL(fileURLWithPath: desktopAppPath)
+            let infoURL = appURL.appendingPathComponent("Contents/Info.plist")
+            if let version = Bundle(url: appURL)?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
                 return "\(desktopDisplayName(for: desktopAppPath)) \(version)"
             }
             if let dictionary = NSDictionary(contentsOf: infoURL),
