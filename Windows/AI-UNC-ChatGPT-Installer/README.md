@@ -1,87 +1,82 @@
 # AI @ UNC ChatGPT Installer for Windows 11
 
-This is a native Windows application that configures ChatGPT Desktop and Codex CLI for UNC's managed Azure OpenAI endpoint. Users launch one graphical `.exe`; there is no launcher script, extraction step, or console window to keep open. The app is self-contained and does not require a separate .NET installation.
+Native Windows GUI installer (C# / WinForms) that configures ChatGPT Desktop and Codex CLI for UNC's managed Azure OpenAI endpoint. Ships as a single self-contained `.exe`—no extraction step, console window, or separate .NET installation required.
 
-## How To Run
+> **Prerequisite:** Have your UNC Azure OpenAI API key ready before starting.
 
-1. Download `AI-UNC-ChatGPT-Installer-Windows.exe`.
-2. Double-click the downloaded file.
-3. Paste the UNC Azure OpenAI API key.
-4. Keep the recommended model and reasoning choices unless a different approved model is needed.
-5. Click `Run Recommended Setup`.
+---
 
-The app warns before closing while work is active and waits for cancellation to finish cleanly. Troubleshooting and recovery actions are on the `Advanced Tools` tab.
+## Quick Start
 
-The interface measures button captions and text using the active Windows font after DPI scaling. A built-in layout audit checks both tabs at startup and records any undersized text control in the setup log.
+1. Download `AI-UNC-ChatGPT-Installer-Windows.exe` from **Releases** and double-click it.
+2. Paste your UNC Azure OpenAI API key.
+3. Keep the recommended model (`gpt-6.1-sol`, `medium` reasoning) unless you need another approved model.
+4. Click **Run Recommended Setup**.
+   - The app backs up any existing `config.toml`, writes the UNC config, tests the UNC endpoint, and installs or launches ChatGPT Desktop / Codex CLI as needed.
 
-## What It Does
+---
 
-- Detects the current `OpenAI.Codex` Windows package and the standalone Codex CLI.
-- Respects `CODEX_HOME` when set; otherwise uses `%USERPROFILE%\.codex`.
-- Uses `Documents\Codex` as the project parent when that existing folder is present; otherwise uses `Documents\ChatGPT`.
-- Does not pass the project parent to ChatGPT Desktop, so setup does not create an empty project in the sidebar.
-- Defaults to `gpt-6.1-sol` with `medium` reasoning.
-- Offers `none` through `xhigh` for `gpt-6.1-sol` and `low`, `medium`, and `high` for `gpt-6-luna`.
-- Shows novice-oriented descriptions for every approved model and reasoning choice.
-- Writes an approved-model catalog when a compatible Codex CLI is available.
-- Refreshes the config and model catalog after installing the CLI on a new computer.
-- Backs up the current `config.toml` before the first setup write.
-- Stores `UNC_AZURE_API_KEY` for the current Windows user in the normal setup path.
-- Offers a restricted-per-user plaintext config fallback only for compatibility cases.
-- Tests the UNC Responses API before reporting a verified setup.
-- Saves logs, a setup receipt, and optional support reports without including the API key.
-- Can reset installer-created configuration or uninstall the desktop app, CLI, and UNC setup.
+## Replacing an API Key
 
-## Application Installation
+1. Reopen `AI-UNC-ChatGPT-Installer-Windows.exe`, paste your new API key, and click **Run Recommended Setup** (or **Write Config** on the **Advanced Tools** tab).
+2. The installer updates `UNC_AZURE_API_KEY` and broadcasts `WM_SETTINGCHANGE` immediately—**fully quit ChatGPT Desktop** (check the system tray if minimized there) and reopen it so it picks up the new key without logging out or rebooting.
 
-Desktop and CLI installation are independent. A successful ChatGPT Desktop install does not prevent the app from installing a missing CLI.
+---
 
-- Downloads OpenAI's official Microsoft web installer first.
-- Validates the web installer's Authenticode trust and Microsoft signer before running it.
-- Falls back to `winget` with the exact Microsoft Store product ID `9PLM9XGG6VKS`.
-- Uses OpenAI's official Codex PowerShell installer as a hidden subprocess only when the standalone CLI is missing.
-- Opens the stable official OpenAI download pages if automatic installation is blocked.
-- Detects only the `OpenAI.Codex` package, not ChatGPT Classic or unrelated Start menu entries.
+## Advanced Tools & Removal
 
-The main installer is a native GUI application. PowerShell is not used for its interface, configuration logic, endpoint testing, detection, logging, or desktop-app installation.
+The **Advanced Tools** tab includes recovery and troubleshooting actions (project parent folders and user files are never deleted):
 
-## Security
+- **Detect / Install Apps / Write Config / Test Connection:** Run individual setup steps on demand.
+- **Support Report:** Writes `AI-UNC-ChatGPT-Installer-Support-Report.txt` to your Desktop (API key is never included).
+- **Reset Config:** Clears `UNC_AZURE_API_KEY` and restores the most recent `config.toml` backup (or archives the active config if no backup exists).
+- **Uninstall Desktop / Uninstall CLI:** Removes the `OpenAI.Codex` Store package (via `winget` or **Installed Apps**) or standalone user-local Codex CLI.
+- **Uninstall UNC Setup:** Removes `UNC_AZURE_API_KEY`, installer support files, restores or archives `config.toml`, and removes detected Desktop/CLI installs from safe known locations.
 
-The installer does not provide UNC AI access by itself. It requires a valid UNC Azure OpenAI API key issued through UNC's existing authorization process, and the resulting ChatGPT/Codex configuration is not functional without that credential.
+---
 
-The app runs as the current user and does not request administrator access. It writes only the current user's Codex configuration and support files, stores the normal credential in that user's environment, verifies the downloaded Microsoft desktop installer before execution, and avoids placing the key in logs, reports, or process command lines. The tool automates steps a user could perform manually; it does not add a new service, background agent, or access path.
+## Technical & Security Details
 
-Internal production distribution should Authenticode-sign the final `.exe` with UNC's Windows code-signing certificate. Unsigned test builds may trigger a Microsoft Defender SmartScreen warning.
+### Security Model
+- **Standard user only:** Runs as the current Windows user and does not request UAC elevation or administrator access.
+- **No services or background agents:** Automates user-level setup steps only; installs no Windows service, scheduled task, or alternate access path.
+- **Credential storage (default):** Stores `UNC_AZURE_API_KEY` as a current-user environment variable (`EnvironmentVariableTarget.User`), updates the installer's process environment, and broadcasts `WM_SETTINGCHANGE` (`"Environment"`) via `SendMessageTimeout`. The key is not written to `config.toml`, logs, receipts, or support reports.
+- **Plaintext fallback (advanced):** Optionally writes `experimental_bearer_token` directly into `config.toml` and restricts NTFS ACLs on that file exclusively to the current user (`FileSecurity` with inheritance disabled).
+- **Verified app downloads:**
+  - Downloads OpenAI's official Microsoft web installer first and validates its **Authenticode signature and Microsoft signer** (`AuthenticodeVerifier`) before executing it.
+  - Falls back to `winget` with exact Microsoft Store product ID `9PLM9XGG6VKS`.
+  - Runs OpenAI's official Codex PowerShell installer (`https://chatgpt.com/codex/install.ps1`) as a hidden non-interactive subprocess (`CODEX_NON_INTERACTIVE=1`, `CI=1`) only when the standalone CLI is missing.
+  - Detects only the `OpenAI.Codex` Store package, not ChatGPT Classic or unrelated Start menu entries.
+- **Code signing:** Internal production builds should be Authenticode-signed with UNC's Windows code-signing certificate; unsigned test builds may trigger a Microsoft Defender SmartScreen warning.
 
-## Files And Settings
+### Files Written & Settings
+- **Codex home:** `%CODEX_HOME%` if set, otherwise `%USERPROFILE%\.codex`
+- **Config & backups:** `<Codex home>\config.toml` and timestamped `config.toml.backup.*`
+- **Filtered model catalog:** `<Codex home>\unc\model-catalog.json` (generated from `codex debug models` when Codex CLI is available, refreshed after CLI install)
+- **Logs & receipts:** `<Codex home>\unc\windows-installer.log`, `setup-receipt.txt`, `workspace-path.txt`
+- **Default project parent:** `Documents\Codex` if it already exists, otherwise `Documents\ChatGPT` (not passed to ChatGPT Desktop on launch, avoiding automatic empty sidebar projects)
+- **Endpoint tested:** `https://azureaiapi.cloud.unc.edu/openai/v1/responses`
 
-- Codex home: `CODEX_HOME`, otherwise `%USERPROFILE%\.codex`
-- Config: `<Codex home>\config.toml`
-- Support directory: `<Codex home>\unc`
-- Workspace setting: `<Codex home>\unc\workspace-path.txt`
-- Default project parent: `Documents\ChatGPT`, or existing `Documents\Codex`
-- Credential: current user's `UNC_AZURE_API_KEY`
+---
 
-## Build
+## Build & Verification
 
-The source is in `Native`. Build the self-contained x64 executable with:
+Source lives in `Native/`. Build the self-contained x64 single-file executable with:
 
 ```powershell
 dotnet publish .\Native\AIUNCChatGPTInstaller.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true
 ```
 
-The published application is:
+Output path:
 
 ```text
 Native\bin\Release\net10.0-windows10.0.17763.0\win-x64\publish\AI-UNC-ChatGPT-Installer.exe
 ```
 
-For a Windows layout-only verification across simulated 100%, 125%, 150%, 175%, and 200% text sizes:
+The x64 build runs on Windows 11 x64 and under emulation on Windows 11 ARM64 (use `-r win-arm64` for a native ARM64 build).
+
+To run the built-in DPI layout audit across simulated 100%–200% text scaling (exits `0` only if every control fits cleanly):
 
 ```powershell
 .\AI-UNC-ChatGPT-Installer.exe --layout-audit-report="$PWD\windows-layout-audit.txt"
 ```
-
-The command exits with code `0` only when all measured controls pass.
-
-The x64 build runs on standard Windows 11 x64 computers and under x64 emulation on Windows 11 ARM64. A native ARM64 build can be produced by changing the runtime to `win-arm64`.
